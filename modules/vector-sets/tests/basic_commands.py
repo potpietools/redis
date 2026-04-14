@@ -3,7 +3,7 @@ import struct
 
 class BasicCommands(TestCase):
     def getname(self):
-        return "VADD, VDIM, VCARD basic usage"
+        return "VADD, VBATCH, VDIM, VCARD basic usage"
 
     def test(self):
         # Test VADD
@@ -19,3 +19,14 @@ class BasicCommands(TestCase):
         # Test VCARD
         card = self.redis.execute_command('VCARD', self.test_key)
         assert card == 1, f"VCARD should return 1, got {card}"
+
+        # Test VBATCH on the same key
+        result = self.redis.execute_command(
+            'VBATCH', self.test_key, 'VALUES', 4, 2,
+            f'{self.test_key}:item:2', '0', '1', '0', '0',
+            f'{self.test_key}:item:3', '0', '0', '1', '0'
+        )
+        assert result == 2, f"VBATCH should return 2 for two new items, got {result}"
+
+        card = self.redis.execute_command('VCARD', self.test_key)
+        assert card == 3, f"VCARD should return 3 after VBATCH, got {card}"
