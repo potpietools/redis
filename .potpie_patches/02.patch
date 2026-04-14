@@ -1,0 +1,34 @@
+diff --git a/modules/vector-sets/commands.json b/modules/vector-sets/commands.json
+index 5f42f876a..7c2cabc22 100644
+--- a/modules/vector-sets/commands.json
++++ b/modules/vector-sets/commands.json
+@@ -196,6 +196,29 @@
+         "type": "string",
+         "optional": true
+       },
++      {
++        "token": "PREFIX",
++        "name": "element-prefix",
++        "type": "string",
++        "optional": true
++      },
++      {
++        "token": "TAGIN",
++        "name": "tag-in",
++        "type": "string",
++        "optional": true,
++        "arguments": [
++          {
++            "name": "field",
++            "type": "string"
++          },
++          {
++            "name": "tags",
++            "type": "string",
++            "multiple": true
++          }
++        ]
++      },
+       {
+         "token": "FILTER-EF",
+         "name": "max-filtering-effort",
