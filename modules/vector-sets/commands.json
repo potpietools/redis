@@ -99,6 +99,98 @@
       "DENYOOM"
     ]
   },
+  "VBATCH": {
+    "summary": "Insert or update many vector-set elements in one request",
+    "complexity": "O(M*log(N)) for a batch of M elements into a vector set of size N.",
+    "group": "vector_set",
+    "since": "8.4.0",
+    "arity": -6,
+    "function": "vbatchCommand",
+    "arguments": [
+      {
+        "name": "key",
+        "type": "key"
+      },
+      {
+        "token": "REDUCE",
+        "name": "reduce",
+        "type": "block",
+        "optional": true,
+        "arguments": [
+          {
+            "name": "dim",
+            "type": "integer"
+          }
+        ]
+      },
+      {
+        "name": "format",
+        "type": "oneof",
+        "arguments": [
+          {
+            "name": "fp32",
+            "type": "pure-token",
+            "token": "FP32"
+          },
+          {
+            "name": "values",
+            "type": "pure-token",
+            "token": "VALUES"
+          }
+        ]
+      },
+      {
+        "name": "batch_shape",
+        "type": "integer"
+      },
+      {
+        "name": "count",
+        "type": "integer"
+      },
+      {
+        "name": "payload",
+        "type": "string"
+      },
+      {
+        "name": "quant_type",
+        "type": "oneof",
+        "optional": true,
+        "arguments": [
+          {
+            "name": "noquant",
+            "type": "pure-token",
+            "token": "NOQUANT"
+          },
+          {
+            "name": "bin",
+            "type": "pure-token",
+            "token": "BIN"
+          },
+          {
+            "name": "q8",
+            "type": "pure-token",
+            "token": "Q8"
+          }
+        ]
+      },
+      {
+        "token": "EF",
+        "name": "build-exploration-factor",
+        "type": "integer",
+        "optional": true
+      },
+      {
+        "token": "M",
+        "name": "numlinks",
+        "type": "integer",
+        "optional": true
+      }
+    ],
+    "command_flags": [
+      "WRITE",
+      "DENYOOM"
+    ]
+  },
   "VREM": {
     "summary": "Remove an element from a vector set",
     "complexity": "O(log(N)) for each element removed, where N is the number of elements in the vector set.",
@@ -181,6 +273,12 @@
       {
         "token": "EPSILON",
         "name": "max_distance",
+        "type": "double",
+        "optional": true
+      },
+      {
+        "token": "MINSCORE",
+        "name": "min_score",
         "type": "double",
         "optional": true
       },
@@ -311,7 +409,7 @@
     "complexity": "O(1)",
     "group": "vector_set",
     "since": "8.0.0",
-    "arity": 2,
+    "arity": -2,
     "function": "vinfoCommand",
     "command_flags": [
       "READONLY",
@@ -321,6 +419,12 @@
       {
         "name": "key",
         "type": "key"
+      },
+      {
+        "token": "DETAIL",
+        "name": "detail",
+        "type": "pure-token",
+        "optional": true
       }
     ]
   },
