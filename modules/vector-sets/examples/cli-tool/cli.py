@@ -61,18 +61,34 @@ def parse_command(command):
     except ValueError as e:
         raise Exception(f"Invalid command syntax: {str(e)}")
 
-def format_response(response):
-    """Format the response to match Redis protocol style"""
+def format_response(response, indent=0):
+    """Format the response to match Redis protocol style."""
+    prefix = " " * indent
     if response is None:
         return "(nil)"
     elif isinstance(response, bool):
         return "+OK" if response else "(error) Operation failed"
+    elif isinstance(response, dict):
+        if not response:
+            return "(empty map)"
+        lines = []
+        for key, value in response.items():
+            key_str = key.decode() if isinstance(key, bytes) else str(key)
+            nested = format_response(value, indent + 2)
+            if "\n" in nested:
+                lines.append(f"{prefix}{key_str}:")
+                lines.append(nested)
+            else:
+                lines.append(f"{prefix}{key_str}: {nested}")
+        return "\n".join(lines)
     elif isinstance(response, (list, set)):
         if not response:
             return "(empty list or set)"
         return "\n".join(f"{i+1}) {item}" for i, item in enumerate(response))
     elif isinstance(response, int):
         return f"(integer) {response}"
+    elif isinstance(response, bytes):
+        return response.decode()
     else:
         return str(response)
 

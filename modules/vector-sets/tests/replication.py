@@ -15,6 +15,18 @@ class ComprehensiveReplicationTest(TestCase):
         # Setup replication between primary and replica
         assert self.setup_replication(), "Failed to setup replication"
 
+        # Exercise replication of updates and batched inserts before the long run.
+        seed_vec = struct.pack('8f', *generate_random_vector(8))
+        updated_vec = struct.pack('8f', *generate_random_vector(8))
+        self.redis.execute_command('VADD', self.test_key, 'FP32', seed_vec, f'{self.test_key}:seed')
+        self.redis.execute_command('VADD', self.test_key, 'FP32', updated_vec, f'{self.test_key}:seed')
+        self.redis.execute_command(
+            'VBATCH', self.test_key, 'VALUES', 8, 2,
+            f'{self.test_key}:batch:1', *[str(x) for x in generate_random_vector(8)],
+            f'{self.test_key}:batch:2', *[str(x) for x in generate_random_vector(8)],
+            'EF', 150
+        )
+
         # Test parameters
         num_vectors = 5000
         vector_dim = 8

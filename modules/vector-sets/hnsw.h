@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+#define HNSW_MAX_LEVEL 16    /* Max level nodes can reach. */
 #define HNSW_DEFAULT_M  16     /* Used when 0 is given at creation time. */
 #define HNSW_MIN_M      4      /* Probably even too low already. */
 #define HNSW_MAX_M      4096   /* Safeguard sanity limit. */
@@ -122,6 +123,18 @@ typedef struct hnswSerNode {
     uint32_t params_count;
 } hnswSerNode;
 
+typedef struct hnswStats {
+    uint64_t node_count;
+    uint64_t total_links;
+    uint64_t layer0_links;
+    uint64_t total_levels;
+    uint32_t max_level;
+    uint32_t max_layer0_degree;
+    uint32_t max_links_per_node;
+    uint64_t isolated_nodes;
+    uint64_t level_histogram[HNSW_MAX_LEVEL + 1];
+} hnswStats;
+
 /* Insert preparation context */
 typedef struct InsertContext InsertContext;
 
@@ -130,6 +143,7 @@ HNSW *hnsw_new(uint32_t vector_dim, uint32_t quant_type, uint32_t m);
 void hnsw_free(HNSW *index,void(*free_value)(void*value));
 void hnsw_node_free(hnswNode *node);
 void hnsw_print_stats(HNSW *index);
+hnswStats hnsw_collect_stats(HNSW *index);
 hnswNode *hnsw_insert(HNSW *index, const float *vector, const int8_t *qvector,
                 float qrange, uint64_t id, void *value, int ef);
 int hnsw_search(HNSW *index, const float *query, uint32_t k,

@@ -163,6 +163,12 @@ struct vsetNodeVal {
     RedisModuleString *attrib;
 };
 
+struct vbatchItem {
+    RedisModuleString *item;
+    RedisModuleString *attrib;
+    float *vec;
+};
+
 /* Count the number of set bits in an integer (population count/Hamming weight).
  * This is a portable implementation that doesn't rely on compiler
  * extensions. */
@@ -297,6 +303,73 @@ const char *vectorSetGetQuantName(struct vsetObject *o) {
     }
 }
 
+void freeVBatchItems(struct vbatchItem *items, long long count) {
+    if (items == NULL) return;
+    for (long long i = 0; i < count; i++) {
+        if (items[i].vec) RedisModule_Free(items[i].vec);
+    }
+    RedisModule_Free(items);
+}
+
+int vectorSetValidateInsertParameters(RedisModuleCtx *ctx,
+    struct vsetObject *vset, size_t dim, uint32_t reduce_dim,
+    uint32_t quant_type, long long hnsw_create_M)
+{
+    if (vset->hnsw->quant_type != quant_type) {
+        RedisModule_ReplyWithError(ctx,
+            "ERR asked quantization mismatch with existing vector set");
+        return REDISMODULE_ERR;
+    }
+
+    if (vset->hnsw->M != hnsw_create_M) {
+        RedisModule_ReplyWithError(ctx,
+            "ERR asked M value mismatch with existing vector set");
+        return REDISMODULE_ERR;
+    }
+
+    if ((vset->proj_matrix == NULL && vset->hnsw->vector_dim != dim) ||
+        (vset->proj_matrix && vset->hnsw->vector_dim != reduce_dim))
+    {
+        RedisModule_ReplyWithErrorFormat(ctx,
+            "ERR Vector dimension mismatch - got %d but set has %d",
+            (int)dim, (int)vset->hnsw->vector_dim);
+        return REDISMODULE_ERR;
+    }
+
+    if (reduce_dim) {
+        if (!vset->proj_matrix) {
+            RedisModule_ReplyWithError(ctx,
+                "ERR cannot add projection to existing set without projection");
+            return REDISMODULE_ERR;
+        }
+        if (reduce_dim != vset->hnsw->vector_dim) {
+            RedisModule_ReplyWithError(ctx,
+                "ERR projection dimension mismatch with existing set");
+            return REDISMODULE_ERR;
+        }
+    }
+
+    if (vset->proj_matrix && dim != vset->proj_input_size) {
+        RedisModule_ReplyWithErrorFormat(ctx,
+            "ERR Input dimension mismatch for projection - got %d but projection expects %d",
+            (int)dim, (int)vset->proj_input_size);
+        return REDISMODULE_ERR;
+    }
+    return REDISMODULE_OK;
+}
+
+int vectorSetProjectInputVector(struct vsetObject *vset, float **vec, size_t *dim) {
+    if (!vset->proj_matrix) return REDISMODULE_OK;
+    float *projected = applyProjection(*vec, vset->proj_matrix,
+                                       vset->proj_input_size,
+                                       vset->hnsw->vector_dim);
+    if (projected == NULL) return REDISMODULE_ERR;
+    RedisModule_Free(*vec);
+    *vec = projected;
+    *dim = vset->hnsw->vector_dim;
+    return REDISMODULE_OK;
+}
+
 /* Insert the specified element into the Vector Set.
  * If update is '1', the existing node will be updated.
  *
@@ -365,6 +438,33 @@ int vectorSetInsert(struct vsetObject *o, float *vec, int8_t *qvec, float qrange
     return 1;
 }
 
+float *parseFp32VectorBlob(RedisModuleString *arg, size_t *dim) {
+    size_t vec_raw_len;
+    const char *blob = RedisModule_StringPtrLen(arg, &vec_raw_len);
+    if (vec_raw_len % 4 || vec_raw_len < 4) return NULL;
+
+    float *vec = RedisModule_Alloc(vec_raw_len);
+    if (vec == NULL) return NULL;
+    memcpy(vec, blob, vec_raw_len);
+    *dim = vec_raw_len / 4;
+    return vec;
+}
+
+float *parseValuesVectorSlice(RedisModuleString **argv, int start_idx, size_t dim) {
+    float *vec = RedisModule_Alloc(sizeof(float) * dim);
+    if (vec == NULL) return NULL;
+
+    for (size_t j = 0; j < dim; j++) {
+        double val;
+        if (RedisModule_StringToDouble(argv[start_idx + j], &val) != REDISMODULE_OK) {
+            RedisModule_Free(vec);
+            return NULL;
+        }
+        vec[j] = val;
+    }
+    return vec;
+}
+
 /* Parse vector from FP32 blob or VALUES format, with optional REDUCE.
  * Format: [REDUCE dim] FP32|VALUES ...
  * Returns allocated vector and sets dimension in *dim.
@@ -401,17 +501,8 @@ float *parseVector(RedisModuleString **argv, int argc, int start_idx,
 
     if (!strcasecmp(vec_format,"FP32")) {
         if (argc < start_idx + 2) return NULL;  // Need FP32 + vector + value.
-        size_t vec_raw_len;
-        const char *blob =
-            RedisModule_StringPtrLen(argv[start_idx+1],&vec_raw_len);
-
-        // Must be 4 bytes per component.
-        if (vec_raw_len % 4 || vec_raw_len < 4) return NULL;
-        *dim = vec_raw_len/4;
-
-        vec = RedisModule_Alloc(vec_raw_len);
+        vec = parseFp32VectorBlob(argv[start_idx+1], dim);
         if (!vec) return NULL;
-        memcpy(vec,blob,vec_raw_len);
         consumed += 2;
     } else if (!strcasecmp(vec_format,"VALUES")) {
         if (argc < start_idx + 2) return NULL;  // Need at least the dimension.
@@ -423,19 +514,8 @@ float *parseVector(RedisModuleString **argv, int argc, int start_idx,
         if (argc < start_idx + 2 + vdim) return NULL;
 
         *dim = vdim;
-        vec = RedisModule_Alloc(sizeof(float) * vdim);
+        vec = parseValuesVectorSlice(argv, start_idx + 2, vdim);
         if (!vec) return NULL;
-
-        for (int j = 0; j < vdim; j++) {
-            double val;
-            if (RedisModule_StringToDouble(argv[start_idx+2+j],&val)
-                != REDISMODULE_OK)
-            {
-                RedisModule_Free(vec);
-                return NULL;
-            }
-            vec[j] = val;
-        }
         consumed += vdim + 2;
     } else {
         return NULL;  // Unknown format.
@@ -545,6 +625,7 @@ int VADD_CASReply(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
             RedisModule_Assert(newnode != NULL);
         }
         RedisModule_DictSet(vset->dict,val,newnode);
+        if (attrib) vset->numattribs++;
         val = NULL; // Don't free it later.
         attrib = NULL; // Don't free it later.
 
@@ -675,6 +756,12 @@ int VADD_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         /* Initialize projection if requested */
         if (reduce_dim) {
             vset->proj_matrix = createProjectionMatrix(dim, reduce_dim);
+            if (vset->proj_matrix == NULL) {
+                RedisModule_Free(vec);
+                vectorSetReleaseObject(vset);
+                return RedisModule_ReplyWithError(ctx,
+                    "ERR unable to create projection matrix");
+            }
             vset->proj_input_size = dim;
 
             /* Project the vector */
@@ -686,58 +773,18 @@ int VADD_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         RedisModule_ModuleTypeSetValue(key,VectorSetType,vset);
     } else {
         vset = RedisModule_ModuleTypeGetValue(key);
-
-        if (vset->hnsw->quant_type != quant_type) {
-            RedisModule_Free(vec);
-            return RedisModule_ReplyWithError(ctx,
-                "ERR asked quantization mismatch with existing vector set");
-        }
-
-        if (vset->hnsw->M != hnsw_create_M) {
-            RedisModule_Free(vec);
-            return RedisModule_ReplyWithError(ctx,
-                "ERR asked M value mismatch with existing vector set");
-        }
-
-        if ((vset->proj_matrix == NULL && vset->hnsw->vector_dim != dim) ||
-            (vset->proj_matrix && vset->hnsw->vector_dim != reduce_dim))
+        if (vectorSetValidateInsertParameters(ctx, vset, dim, reduce_dim,
+                                              quant_type, hnsw_create_M)
+            != REDISMODULE_OK)
         {
             RedisModule_Free(vec);
-            return RedisModule_ReplyWithErrorFormat(ctx,
-                "ERR Vector dimension mismatch - got %d but set has %d",
-                (int)dim, (int)vset->hnsw->vector_dim);
+            return REDISMODULE_OK;
         }
 
-        /* Check REDUCE compatibility */
-        if (reduce_dim) {
-            if (!vset->proj_matrix) {
-                RedisModule_Free(vec);
-                return RedisModule_ReplyWithError(ctx,
-                    "ERR cannot add projection to existing set without projection");
-            }
-            if (reduce_dim != vset->hnsw->vector_dim) {
-                RedisModule_Free(vec);
-                return RedisModule_ReplyWithError(ctx,
-                    "ERR projection dimension mismatch with existing set");
-            }
-        }
-
-        /* Apply projection if needed */
-        if (vset->proj_matrix) {
-            /* Ensure input dimension matches the projection matrix's expected input dimension */
-            if (dim != vset->proj_input_size) {
-                RedisModule_Free(vec);
-                return RedisModule_ReplyWithErrorFormat(ctx,
-                    "ERR Input dimension mismatch for projection - got %d but projection expects %d",
-                    (int)dim, (int)vset->proj_input_size);
-            }
-
-            float *projected = applyProjection(vec, vset->proj_matrix,
-                                             vset->proj_input_size,
-                                             vset->hnsw->vector_dim);
+        if (vectorSetProjectInputVector(vset, &vec, &dim) != REDISMODULE_OK) {
             RedisModule_Free(vec);
-            vec = projected;
-            dim = vset->hnsw->vector_dim;
+            return RedisModule_ReplyWithError(ctx,
+                "ERR unable to project vector");
         }
     }
 
@@ -784,7 +831,202 @@ int VADD_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RedisModule_Free(vec);
 
     RedisModule_ReplyWithBool(ctx,added);
-    if (added) RedisModule_ReplicateVerbatim(ctx);
+    RedisModule_ReplicateVerbatim(ctx);
+    return REDISMODULE_OK;
+}
+
+/* VBATCH key [REDUCE dim] FP32 count element blob [SETATTR json] ...
+ *              [EF build-ef] [NOQUANT | BIN | Q8] [M count]
+ * VBATCH key [REDUCE dim] VALUES dim count element value1 .. valueN
+ *              [SETATTR json] ... [EF build-ef] [NOQUANT | BIN | Q8] [M count]
+ *
+ * The command validates the full payload before mutating the set, then applies
+ * inserts and updates sequentially using the same semantics as VADD. The reply
+ * is the number of newly added elements. Updated elements are not counted. */
+int VBATCH_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    RedisModule_AutoMemory(ctx);
+
+    if (argc < 6) return RedisModule_WrongArity(ctx);
+
+    int j = 2;
+    uint32_t reduce_dim = 0;
+    if (argc > j + 2 && !strcasecmp(RedisModule_StringPtrLen(argv[j], NULL), "REDUCE")) {
+        long long rdim;
+        if (RedisModule_StringToLongLong(argv[j + 1], &rdim) != REDISMODULE_OK || rdim <= 0)
+            return RedisModule_ReplyWithError(ctx, "ERR invalid REDUCE dimension");
+        reduce_dim = rdim;
+        j += 2;
+    }
+
+    if (argc <= j + 1) return RedisModule_WrongArity(ctx);
+
+    int values_format = 0;
+    size_t dim = 0;
+    long long item_count = 0;
+    const char *format = RedisModule_StringPtrLen(argv[j++], NULL);
+    if (!strcasecmp(format, "VALUES")) {
+        long long batch_dim;
+        if (argc <= j + 1 ||
+            RedisModule_StringToLongLong(argv[j], &batch_dim) != REDISMODULE_OK ||
+            batch_dim <= 0 ||
+            RedisModule_StringToLongLong(argv[j + 1], &item_count) != REDISMODULE_OK ||
+            item_count <= 0)
+        {
+            return RedisModule_ReplyWithError(ctx, "ERR invalid VALUES batch header");
+        }
+        values_format = 1;
+        dim = batch_dim;
+        j += 2;
+    } else if (!strcasecmp(format, "FP32")) {
+        if (RedisModule_StringToLongLong(argv[j], &item_count) != REDISMODULE_OK || item_count <= 0)
+            return RedisModule_ReplyWithError(ctx, "ERR invalid FP32 batch count");
+        j++;
+    } else {
+        return RedisModule_ReplyWithError(ctx, "ERR format must be FP32 or VALUES");
+    }
+
+    struct vbatchItem *items = RedisModule_Calloc(item_count, sizeof(*items));
+    if (items == NULL) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
+
+    for (long long i = 0; i < item_count; i++) {
+        if (j >= argc) {
+            freeVBatchItems(items, item_count);
+            return RedisModule_WrongArity(ctx);
+        }
+
+        items[i].item = argv[j++];
+        if (values_format) {
+            if (argc < j + (int)dim) {
+                freeVBatchItems(items, item_count);
+                return RedisModule_WrongArity(ctx);
+            }
+            items[i].vec = parseValuesVectorSlice(argv, j, dim);
+            if (items[i].vec == NULL) {
+                freeVBatchItems(items, item_count);
+                return RedisModule_ReplyWithError(ctx, "ERR invalid VALUES vector");
+            }
+            j += dim;
+        } else {
+            size_t item_dim;
+            if (j >= argc) {
+                freeVBatchItems(items, item_count);
+                return RedisModule_WrongArity(ctx);
+            }
+            items[i].vec = parseFp32VectorBlob(argv[j++], &item_dim);
+            if (items[i].vec == NULL) {
+                freeVBatchItems(items, item_count);
+                return RedisModule_ReplyWithError(ctx, "ERR invalid FP32 vector");
+            }
+            if (i == 0) dim = item_dim;
+            if (item_dim != dim) {
+                freeVBatchItems(items, item_count);
+                return RedisModule_ReplyWithError(ctx,
+                    "ERR all FP32 vectors in a batch must have the same dimension");
+            }
+        }
+
+        if (j + 1 < argc &&
+            !strcasecmp(RedisModule_StringPtrLen(argv[j], NULL), "SETATTR"))
+        {
+            items[i].attrib = argv[j + 1];
+            j += 2;
+        }
+    }
+
+    int had_tail_options = (j < argc);
+    uint32_t quant_type = HNSW_QUANT_Q8;
+    long long ef = VSET_DEFAULT_C_EF;
+    long long hnsw_create_M = HNSW_DEFAULT_M;
+    for (; j < argc; j++) {
+        const char *opt = RedisModule_StringPtrLen(argv[j], NULL);
+        if (!strcasecmp(opt, "EF") && j + 1 < argc) {
+            if (RedisModule_StringToLongLong(argv[j + 1], &ef) != REDISMODULE_OK ||
+                ef <= 0 || ef > 1000000)
+            {
+                freeVBatchItems(items, item_count);
+                return RedisModule_ReplyWithError(ctx, "ERR invalid EF");
+            }
+            j++;
+        } else if (!strcasecmp(opt, "M") && j + 1 < argc) {
+            if (RedisModule_StringToLongLong(argv[j + 1], &hnsw_create_M) != REDISMODULE_OK ||
+                hnsw_create_M < HNSW_MIN_M || hnsw_create_M > HNSW_MAX_M)
+            {
+                freeVBatchItems(items, item_count);
+                return RedisModule_ReplyWithError(ctx, "ERR invalid M");
+            }
+            j++;
+        } else if (!strcasecmp(opt, "NOQUANT")) {
+            quant_type = HNSW_QUANT_NONE;
+        } else if (!strcasecmp(opt, "BIN")) {
+            quant_type = HNSW_QUANT_BIN;
+        } else if (!strcasecmp(opt, "Q8")) {
+            quant_type = HNSW_QUANT_Q8;
+        } else {
+            freeVBatchItems(items, item_count);
+            return RedisModule_ReplyWithError(ctx,
+                had_tail_options ?
+                "ERR invalid option after batch payload" :
+                "ERR syntax error in VBATCH payload");
+        }
+    }
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1],
+        REDISMODULE_READ | REDISMODULE_WRITE);
+    int type = RedisModule_KeyType(key);
+    if (type != REDISMODULE_KEYTYPE_EMPTY &&
+        RedisModule_ModuleTypeGetType(key) != VectorSetType)
+    {
+        freeVBatchItems(items, item_count);
+        return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    }
+
+    struct vsetObject *vset;
+    if (type == REDISMODULE_KEYTYPE_EMPTY) {
+        vset = createVectorSetObject(reduce_dim ? reduce_dim : dim,
+                                     quant_type, hnsw_create_M);
+        if (vset == NULL) {
+            freeVBatchItems(items, item_count);
+            return RedisModule_ReplyWithError(ctx,
+                "ERR unable to create a Vector Set: system resources issue?");
+        }
+        if (reduce_dim) {
+            vset->proj_matrix = createProjectionMatrix(dim, reduce_dim);
+            if (vset->proj_matrix == NULL) {
+                freeVBatchItems(items, item_count);
+                return RedisModule_ReplyWithError(ctx,
+                    "ERR unable to create projection matrix");
+            }
+            vset->proj_input_size = dim;
+        }
+        RedisModule_ModuleTypeSetValue(key, VectorSetType, vset);
+    } else {
+        vset = RedisModule_ModuleTypeGetValue(key);
+        if (vectorSetValidateInsertParameters(ctx, vset, dim, reduce_dim,
+                                              quant_type, hnsw_create_M)
+            != REDISMODULE_OK)
+        {
+            freeVBatchItems(items, item_count);
+            return REDISMODULE_OK;
+        }
+    }
+
+    for (long long i = 0; i < item_count; i++) {
+        size_t item_dim = dim;
+        if (vectorSetProjectInputVector(vset, &items[i].vec, &item_dim) != REDISMODULE_OK) {
+            freeVBatchItems(items, item_count);
+            return RedisModule_ReplyWithError(ctx, "ERR unable to project vector");
+        }
+    }
+
+    int added = 0;
+    for (long long i = 0; i < item_count; i++) {
+        added += vectorSetInsert(vset, items[i].vec, NULL, 0,
+                                 items[i].item, items[i].attrib, 1, ef);
+    }
+
+    freeVBatchItems(items, item_count);
+    RedisModule_ReplyWithLongLong(ctx, added);
+    RedisModule_ReplicateVerbatim(ctx);
     return REDISMODULE_OK;
 }
 
@@ -805,9 +1047,9 @@ int vectorSetFilterCallback(void *value, void *privdata) {
  * to the vset object is handled by the caller, however the function
  * handles the HNSW locking explicitly. */
 void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
-    float *vec, unsigned long count, float epsilon, unsigned long withscores,
-    unsigned long withattribs, unsigned long ef, exprstate *filter_expr,
-    unsigned long filter_ef, int ground_truth)
+    float *vec, unsigned long count, float epsilon, double minscore,
+    unsigned long withscores, unsigned long withattribs, unsigned long ef,
+    exprstate *filter_expr, unsigned long filter_ef, int ground_truth)
 {
     /* In our scan, we can't just collect 'count' elements as
      * if count is small we would explore the graph in an insufficient
@@ -855,6 +1097,8 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
     long long arraylen = 0;
     for (unsigned int i = 0; i < found && i < count; i++) {
         if (distances[i]/2 > epsilon) break;
+        double similarity = 1.0 - distances[i]/2.0;
+        if (similarity < minscore) break;
         struct vsetNodeVal *nv = neighbors[i]->value;
         RedisModule_ReplyWithString(ctx, nv->item);
         arraylen++;
@@ -872,7 +1116,7 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
 
         if (withscores) {
             /* The similarity score is provided in a 0-1 range. */
-            RedisModule_ReplyWithDouble(ctx, 1.0 - distances[i]/2.0);
+            RedisModule_ReplyWithDouble(ctx, similarity);
         }
         if (withattribs) {
             /* Return the attributes as well, if any. */
@@ -914,7 +1158,9 @@ void *VSIM_thread(void *arg) {
     exprstate *filter_expr = targ[8];
     unsigned long filter_ef = (unsigned long)targ[9];
     unsigned long ground_truth = (unsigned long)targ[10];
+    double minscore = *((double*)targ[11]);
     RedisModule_Free(targ[4]);
+    RedisModule_Free(targ[11]);
     RedisModule_Free(targ);
 
     /* Lock the object and signal that we are no longer pending
@@ -926,7 +1172,8 @@ void *VSIM_thread(void *arg) {
     RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(bc);
 
     // Run the query.
-    VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
+    VSIM_execute(ctx, vset, vec, count, epsilon, minscore, withscores,
+                 withattribs, ef, filter_expr, filter_ef, ground_truth);
     pthread_rwlock_unlock(&vset->in_use_lock);
 
     // Cleanup.
@@ -950,8 +1197,11 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     long long count = VSET_DEFAULT_COUNT;   /* New default value */
     long long ef = 0;       /* Exploration factor (see HNSW paper) */
     double epsilon = 2.0;   /* Max cosine distance */
+    double minscore = 0.0;  /* Minimum similarity score to return. */
     long long ground_truth = 0; /* Linear scan instead of HNSW search? */
     int no_thread = 0;       /* NOTHREAD option: exec on main thread. */
+    int minscore_specified = 0;
+    int epsilon_specified = 0;
 
     /* Things computed later. */
     long long filter_ef = 0;
@@ -1076,6 +1326,17 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
                 if (filter_expr) exprFree(filter_expr);
                 return RedisModule_ReplyWithError(ctx, "ERR invalid EPSILON");
             }
+            epsilon_specified = 1;
+            j += 2;
+        } else if (!strcasecmp(opt, "MINSCORE") && j+1 < argc) {
+            if (RedisModule_StringToDouble(argv[j+1], &minscore) !=
+                REDISMODULE_OK || minscore < 0 || minscore > 1)
+            {
+                RedisModule_Free(vec);
+                if (filter_expr) exprFree(filter_expr);
+                return RedisModule_ReplyWithError(ctx, "ERR invalid MINSCORE");
+            }
+            minscore_specified = 1;
             j += 2;
         } else if (!strcasecmp(opt, "EF") && j+1 < argc) {
             if (RedisModule_StringToLongLong(argv[j+1], &ef) !=
@@ -1118,6 +1379,13 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         }
     }
 
+    if (epsilon_specified && minscore_specified) {
+        RedisModule_Free(vec);
+        if (filter_expr) exprFree(filter_expr);
+        return RedisModule_ReplyWithError(ctx,
+            "ERR EPSILON and MINSCORE are mutually exclusive");
+    }
+
     int threaded_request = 1; // Run on a thread, by default.
     if (filter_ef == 0) filter_ef = count * 100; // Max filter visited nodes.
 
@@ -1139,7 +1407,7 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
          * free slot if all the HNSW_MAX_THREADS slots are used. */
         RedisModuleBlockedClient *bc = RedisModule_BlockClient(ctx,NULL,NULL,NULL,0);
         pthread_t tid;
-        void **targ = RedisModule_Alloc(sizeof(void*)*11);
+        void **targ = RedisModule_Alloc(sizeof(void*)*12);
         targ[0] = bc;
         targ[1] = vset;
         targ[2] = vec;
@@ -1152,17 +1420,22 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         targ[8] = (void*)filter_expr;
         targ[9] = (void*)(unsigned long)filter_ef;
         targ[10] = (void*)(unsigned long)ground_truth;
+        targ[11] = RedisModule_Alloc(sizeof(double));
+        *((double*)targ[11]) = minscore;
         RedisModule_BlockedClientMeasureTimeStart(bc);
         vset->thread_creation_pending++;
         if (pthread_create(&tid,NULL,VSIM_thread,targ) != 0) {
             vset->thread_creation_pending--;
             RedisModule_AbortBlock(bc);
             RedisModule_Free(targ[4]);
+            RedisModule_Free(targ[11]);
             RedisModule_Free(targ);
-            VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
+            VSIM_execute(ctx, vset, vec, count, epsilon, minscore, withscores,
+                         withattribs, ef, filter_expr, filter_ef, ground_truth);
         }
     } else {
-        VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
+        VSIM_execute(ctx, vset, vec, count, epsilon, minscore, withscores,
+                     withattribs, ef, filter_expr, filter_ef, ground_truth);
     }
 
     return REDISMODULE_OK;
@@ -1490,7 +1763,14 @@ int VLINKS_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 int VINFO_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     RedisModule_AutoMemory(ctx);
 
-    if (argc != 2) return RedisModule_WrongArity(ctx);
+    if (argc != 2 && argc != 3) return RedisModule_WrongArity(ctx);
+
+    int detail = 0;
+    if (argc == 3) {
+        if (strcasecmp(RedisModule_StringPtrLen(argv[2], NULL), "DETAIL"))
+            return RedisModule_ReplyWithError(ctx, "ERR syntax error");
+        detail = 1;
+    }
 
     RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ);
     int type = RedisModule_KeyType(key);
@@ -1504,7 +1784,7 @@ int VINFO_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
     struct vsetObject *vset = RedisModule_ModuleTypeGetValue(key);
 
     /* Reply with hash */
-    RedisModule_ReplyWithMap(ctx, 9);
+    RedisModule_ReplyWithMap(ctx, detail ? 16 : 9);
 
     /* Quantization type */
     RedisModule_ReplyWithSimpleString(ctx, "quant-type");
@@ -1542,6 +1822,64 @@ int VINFO_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
     /* HNSW max node ID. */
     RedisModule_ReplyWithSimpleString(ctx, "hnsw-max-node-uid");
     RedisModule_ReplyWithLongLong(ctx, vset->hnsw->last_id);
+
+    if (detail) {
+        hnswStats stats = hnsw_collect_stats(vset->hnsw);
+        double attribute_coverage = 0.0;
+        double avg_level = 0.0;
+        if (stats.node_count) {
+            attribute_coverage = (double)vset->numattribs / stats.node_count;
+            avg_level = (double)stats.total_levels / stats.node_count;
+        }
+
+        RedisModule_ReplyWithSimpleString(ctx, "projection-enabled");
+        RedisModule_ReplyWithBool(ctx, vset->proj_matrix != NULL);
+
+        RedisModule_ReplyWithSimpleString(ctx, "bytes-per-vector");
+        RedisModule_ReplyWithLongLong(ctx, hnsw_quants_bytes(vset->hnsw));
+
+        RedisModule_ReplyWithSimpleString(ctx, "estimated-vector-bytes");
+        RedisModule_ReplyWithLongLong(ctx,
+            hnsw_quants_bytes(vset->hnsw) * stats.node_count);
+
+        RedisModule_ReplyWithSimpleString(ctx, "attribute-coverage");
+        RedisModule_ReplyWithDouble(ctx, attribute_coverage);
+
+        RedisModule_ReplyWithSimpleString(ctx, "avg-level");
+        RedisModule_ReplyWithDouble(ctx, avg_level);
+
+        RedisModule_ReplyWithSimpleString(ctx, "search-defaults");
+        RedisModule_ReplyWithMap(ctx, 2);
+        RedisModule_ReplyWithSimpleString(ctx, "build-ef");
+        RedisModule_ReplyWithLongLong(ctx, VSET_DEFAULT_C_EF);
+        RedisModule_ReplyWithSimpleString(ctx, "search-ef");
+        RedisModule_ReplyWithLongLong(ctx, VSET_DEFAULT_SEARCH_EF);
+
+        RedisModule_ReplyWithSimpleString(ctx, "graph-stats");
+        RedisModule_ReplyWithMap(ctx, 8);
+        RedisModule_ReplyWithSimpleString(ctx, "total-links");
+        RedisModule_ReplyWithLongLong(ctx, stats.total_links);
+        RedisModule_ReplyWithSimpleString(ctx, "undirected-edges");
+        RedisModule_ReplyWithLongLong(ctx, stats.total_links / 2);
+        RedisModule_ReplyWithSimpleString(ctx, "avg-links-per-node");
+        RedisModule_ReplyWithDouble(ctx,
+            stats.node_count ? (double)stats.total_links / stats.node_count : 0.0);
+        RedisModule_ReplyWithSimpleString(ctx, "avg-layer0-degree");
+        RedisModule_ReplyWithDouble(ctx,
+            stats.node_count ? (double)stats.layer0_links / stats.node_count : 0.0);
+        RedisModule_ReplyWithSimpleString(ctx, "max-layer0-degree");
+        RedisModule_ReplyWithLongLong(ctx, stats.max_layer0_degree);
+        RedisModule_ReplyWithSimpleString(ctx, "max-links-per-node");
+        RedisModule_ReplyWithLongLong(ctx, stats.max_links_per_node);
+        RedisModule_ReplyWithSimpleString(ctx, "isolated-nodes");
+        RedisModule_ReplyWithLongLong(ctx, stats.isolated_nodes);
+        RedisModule_ReplyWithSimpleString(ctx, "level-histogram");
+        RedisModule_ReplyWithMap(ctx, stats.max_level + 1);
+        for (uint32_t level = 0; level <= stats.max_level; level++) {
+            RedisModule_ReplyWithLongLong(ctx, level);
+            RedisModule_ReplyWithLongLong(ctx, stats.level_histogram[level]);
+        }
+    }
 
     return REDISMODULE_OK;
 }
@@ -2298,6 +2636,55 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
     };
     if (RedisModule_SetCommandInfo(vadd_cmd, &vadd_info) == REDISMODULE_ERR) return REDISMODULE_ERR;
 
+    // Register command VBATCH
+    if (RedisModule_CreateCommand(ctx,"VBATCH",
+        VBATCH_RedisCommand,"write deny-oom",1,1,1) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+
+    RedisModuleCommand *vbatch_cmd = RedisModule_GetCommand(ctx, "VBATCH");
+    if (vbatch_cmd == NULL) return REDISMODULE_ERR;
+
+    RedisModuleCommandArg vbatch_args[] = {
+        { .name = "key", .type = REDISMODULE_ARG_TYPE_KEY, .key_spec_index = 0 },
+        { .name = "reduce", .type = REDISMODULE_ARG_TYPE_BLOCK, .token = "REDUCE", .flags = REDISMODULE_CMD_ARG_OPTIONAL,
+            .subargs = (RedisModuleCommandArg[]) {
+                { .name = "dim", .type = REDISMODULE_ARG_TYPE_INTEGER },
+                { .name = NULL }
+            }
+        },
+        { .name = "format", .type = REDISMODULE_ARG_TYPE_ONEOF, .subargs = (RedisModuleCommandArg[]) {
+                { .name = "fp32", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "FP32" },
+                { .name = "values", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "VALUES" },
+                { .name = NULL }
+            }
+        },
+        { .name = "header", .type = REDISMODULE_ARG_TYPE_BLOCK, .subargs = (RedisModuleCommandArg[]) {
+                { .name = "batch_shape", .type = REDISMODULE_ARG_TYPE_INTEGER },
+                { .name = "count", .type = REDISMODULE_ARG_TYPE_INTEGER },
+                { .name = NULL }
+            }
+        },
+        { .name = "payload", .type = REDISMODULE_ARG_TYPE_STRING },
+        { .name = "build-exploration-factor", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "EF", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+        { .name = "quant_type", .type = REDISMODULE_ARG_TYPE_ONEOF, .flags = REDISMODULE_CMD_ARG_OPTIONAL, .subargs = (RedisModuleCommandArg[]) {
+                { .name = "noquant", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "NOQUANT" },
+                { .name = "bin", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "BIN" },
+                { .name = "q8", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "Q8" },
+                { .name = NULL }
+            }
+        },
+        { .name = "numlinks", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "M", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+        { .name = NULL }
+    };
+    RedisModuleCommandInfo vbatch_info = {
+        .version = REDISMODULE_COMMAND_INFO_VERSION,
+        .summary = "Insert or update many vector-set elements in one request",
+        .since = "8.4.0",
+        .arity = -6,
+        .args = vbatch_args,
+    };
+    if (RedisModule_SetCommandInfo(vbatch_cmd, &vbatch_info) == REDISMODULE_ERR) return REDISMODULE_ERR;
+
     // Register command VREM
     if (RedisModule_CreateCommand(ctx,"VREM",
         VREM_RedisCommand,"write",1,1,1) == REDISMODULE_ERR)
@@ -2342,6 +2729,7 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
         { .name = "withattribs", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "WITHATTRIBS", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
         { .name = "count", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "COUNT", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
         { .name = "max_distance", .type = REDISMODULE_ARG_TYPE_DOUBLE, .token = "EPSILON", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+        { .name = "min_score", .type = REDISMODULE_ARG_TYPE_DOUBLE, .token = "MINSCORE", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
         { .name = "search-exploration-factor", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "EF", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
         { .name = "expression", .type = REDISMODULE_ARG_TYPE_STRING, .token = "FILTER", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
         { .name = "max-filtering-effort", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "FILTER-EF", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
@@ -2456,13 +2844,14 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
 
     RedisModuleCommandArg vinfo_args[] = {
         { .name = "key", .type = REDISMODULE_ARG_TYPE_KEY, .key_spec_index = 0 },
+        { .name = "detail", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "DETAIL", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
         { .name = NULL }
     };
     RedisModuleCommandInfo vinfo_info = {
         .version = REDISMODULE_COMMAND_INFO_VERSION,
         .summary = "Return information about a vector set",
         .since = "8.0.0",
-        .arity = 2,
+        .arity = -2,
         .args = vinfo_args,
     };
     if (RedisModule_SetCommandInfo(vinfo_cmd, &vinfo_info) == REDISMODULE_ERR) return REDISMODULE_ERR;
