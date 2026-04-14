@@ -51,6 +51,8 @@ class HNSWPersistence(TestCase):
                                             dim, query_vec_normal)
         initial_projected = self._verify_results(f"{self.test_key}:projected", 
                                                dim, query_vec_projected, reduced_dim)
+        projected_info_before = self.redis3.execute_command(
+            'VINFO', f"{self.test_key}:projected", 'DETAIL')
 
         # Force Redis to save and reload the dataset
         self.redis.execute_command('DEBUG', 'RELOAD')
@@ -60,6 +62,8 @@ class HNSWPersistence(TestCase):
                                              dim, query_vec_normal)
         reloaded_projected = self._verify_results(f"{self.test_key}:projected", 
                                                 dim, query_vec_projected, reduced_dim)
+        projected_info_after = self.redis3.execute_command(
+            'VINFO', f"{self.test_key}:projected", 'DETAIL')
 
         # Verify normal vectors results
         assert len(initial_normal) == len(reloaded_normal), \
@@ -81,6 +85,11 @@ class HNSWPersistence(TestCase):
             assert abs(initial_projected[key] - reloaded_projected[key]) < 0.0001, \
                 f"Projected vectors: Score mismatch for {key}: " + \
                 f"before={initial_projected[key]:.6f}, after={reloaded_projected[key]:.6f}"
+
+        assert projected_info_before[b'projection-enabled'] is True, \
+            "Projected set should report projection-enabled before reload"
+        assert projected_info_after[b'projection-enabled'] is True, \
+            "Projected set should report projection-enabled after reload"
 
         self.redis.delete(f"{self.test_key}:normal")
         self.redis.delete(f"{self.test_key}:projected")
