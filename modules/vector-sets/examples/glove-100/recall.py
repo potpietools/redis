@@ -16,12 +16,14 @@ import argparse
 # Initialize Redis connection
 redis_client = redis.Redis(host='localhost', port=6379, decode_responses=True, encoding='utf-8')
 
-def get_redis_neighbors(query_vector, k):
+def get_redis_neighbors(query_vector, k, minscore=None):
     """Get nearest neighbors using Redis VSIM command"""
     args = ["VSIM", "glove_embeddings_bin", "VALUES", "100"]
     args.extend(map(str, query_vector))
     args.extend(["COUNT", str(k)])
     args.extend(["EF", 100])
+    if minscore is not None:
+        args.extend(["MINSCORE", str(minscore)])
     if False:
         print(args)
         exit(1)
@@ -38,6 +40,7 @@ def main():
     parser = argparse.ArgumentParser(description='Evaluate Redis VSIM recall')
     parser.add_argument('--k', type=int, default=10, help='Number of neighbors to evaluate (default: 10)')
     parser.add_argument('--batch', type=int, default=100, help='Progress update frequency (default: 100)')
+    parser.add_argument('--minscore', type=float, default=None, help='Optional similarity floor passed to VSIM')
     args = parser.parse_args()
 
     k = args.k
@@ -55,7 +58,7 @@ def main():
         for i in tqdm(range(num_queries)):
             try:
                 # Get Redis results
-                redis_neighbors = get_redis_neighbors(test_vectors[i], k)
+                redis_neighbors = get_redis_neighbors(test_vectors[i], k, args.minscore)
                 
                 # Get ground truth for this query
                 true_neighbors = ground_truth_neighbors[i]

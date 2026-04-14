@@ -42,3 +42,18 @@ Example:
     8) Pasta&Noodles,Linguine,100g,357 cal,1499 kJ
     9) Pasta&Noodles,Rotini,100g,353 cal,1483 kJ
     10) Pasta&Noodles,Rigatoni,100g,353 cal,1483 kJ
+
+The CLI is also handy for the newer demo-oriented surfaces:
+
+    redis> VBATCH snacks VALUES 3 2 chip 1 0 0 SETATTR {"kind":"salty"} juice 0 1 0
+    (integer) 2
+
+    redis> VSIM snacks !"something salty" WITHSCORES MINSCORE 0.85
+    1) chip
+    2) 0.91
+
+    redis> VINFO snacks DETAIL
+    quant-type: int8
+    size: (integer) 2
+    graph-stats:
+      total-links: (integer) 2
