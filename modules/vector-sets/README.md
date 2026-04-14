@@ -64,9 +64,30 @@ performed in the background, while the command is executed in the main thread.
 
 `M` defaults to 16 and is the HNSW famous `M` parameters. It is the maximum number of connections that each node of the graph have with other nodes: more connections mean more memory, but a better ability to explore the graph. Nodes at layer zero (every node exists at least at layer zero) have `M*2` connections, while the other layers only have `M` connections. This means that, for instance, an `M` of 64 will use at least 1024 bytes of memory for each node! That is, `64 links * 2 times * 8 bytes pointers`, and even more, since on average each node has something like 1.33 layers (but the other layers have just `M` connections, instead of `M*2`). If you don't have a recall quality problem, the default is fine, and uses a limited amount of memory.
 
+**VBATCH: add or update many items into a vector set**
+
+    VBATCH key [REDUCE dim] VALUES dim count element value1 ... valueN [SETATTR json] ...
+               [EF build-exploration-factor] [NOQUANT | Q8 | BIN] [M <numlinks>]
+    VBATCH key [REDUCE dim] FP32 count element vector [SETATTR json] ...
+               [EF build-exploration-factor] [NOQUANT | Q8 | BIN] [M <numlinks>]
+
+`VBATCH` validates the full payload before mutating the vector set, then applies all inserts and updates sequentially. The reply is the number of newly added elements. Existing elements are updated in place and are not counted in the reply.
+
+Example with `VALUES`:
+
+    VBATCH demo VALUES 3 2 \
+        movie:1 1 0 0 SETATTR {"genre":"scifi"} \
+        movie:2 0 1 0
+
+Example with `FP32`:
+
+    VBATCH demo FP32 2 movie:3 <blob1> movie:4 <blob2> EF 250
+
+`VBATCH` is a good fit for demo and ingestion workloads because it reduces client round trips while preserving the same quantization, projection and attribute semantics of `VADD`.
+
 **VSIM: return elements by vector similarity**
 
-    VSIM key [ELE|FP32|VALUES] <vector or element> [WITHSCORES] [WITHATTRIBS] [COUNT num] [EPSILON delta] [EF search-exploration-factor] [FILTER expression] [FILTER-EF max-filtering-effort] [TRUTH] [NOTHREAD]
+    VSIM key [ELE|FP32|VALUES] <vector or element> [WITHSCORES] [WITHATTRIBS] [COUNT num] [EPSILON delta | MINSCORE score] [EF search-exploration-factor] [FILTER expression] [FILTER-EF max-filtering-effort] [TRUTH] [NOTHREAD]
 
 The command returns similar vectors, for simplicity (and verbosity) in the following example, instead of providing a vector using FP32 or VALUES (like in `VADD`), we will ask for elements having a vector similar to a given element already in the sorted set:
 
@@ -93,6 +114,8 @@ It is possible to specify a `COUNT` and also to get the similarity score (from 1
     6) "0.8226882219314575"
 
 It is also possible to specify a `EPSILON`, that is a floating point number between 0 and 1 in order to only return elements that have a distance that is no further than the specified one. In vector sets, the returned elements have a similarity score (when compared to the query vector) that is between 1 and 0, where 1 means identical, 0 opposite vectors. If for instance the `EPSILON` option is specified with an argument of 0.2, it means that we will get only elements that have a similarity of 0.8 or better (a distance < 0.2). This is useful when a large `COUNT` is specified, yet we don't want elements that are too far away our query vector.
+
+Alternatively, it is possible to specify `MINSCORE` directly in similarity space. For example, `MINSCORE 0.85` means "return at most `COUNT` items, but stop once similarity drops below 0.85". `EPSILON` and `MINSCORE` are mutually exclusive because they describe the same threshold in different units.
 
 The `EF` argument is the exploration factor: the higher it is, the slower the command becomes, but the better the index is explored to find nodes that are near to our query. Sensible values are from 50 to 1000.
 
@@ -269,7 +292,7 @@ The command reports the neighbors for each level.
 
 **VINFO: introspection command that shows info about a vector set**
 
-    VINFO key
+    VINFO key [DETAIL]
 
 Example:
 
@@ -286,6 +309,15 @@ Example:
     10) (integer) 1
     11) hnsw-max-node-uid
     12) (integer) 3000000
+
+With the optional `DETAIL` token, `VINFO` returns additional diagnostics that are useful during demos and tuning sessions:
+
+- projection usage
+- bytes per stored vector
+- estimated vector storage footprint
+- attribute coverage
+- default build/search effort
+- graph link statistics and level histogram
 
 **VSETATTR: associate or remove the JSON attributes of elements**
 

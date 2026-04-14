@@ -14,15 +14,14 @@ from tqdm import tqdm
 # Initialize Redis connection
 redis_client = redis.Redis(host='localhost', port=6379, decode_responses=True, encoding='utf-8')
 
-def add_to_redis(index, embedding):
-    """Add embedding to Redis using VADD command"""
-    args = ["VADD", "glove_embeddings", "VALUES", "100"]  # 100 is vector dimension
-    args.extend(map(str, embedding))
-    args.append(f"{index}")  # Using index as identifier since we don't have words
+def add_batch_to_redis(start_index, embeddings):
+    """Add a batch of embeddings to Redis using VBATCH."""
+    args = ["VBATCH", "glove_embeddings", "VALUES", "100", str(len(embeddings))]
+    for offset, embedding in enumerate(embeddings):
+        args.append(f"{start_index + offset}")
+        args.extend(map(str, embedding))
     args.append("EF")
     args.append("200")
-    # args.append("NOQUANT")
-    # args.append("BIN")
     redis_client.execute_command(*args)
 
 def main():
@@ -40,14 +39,11 @@ def main():
             batch_end = min(i + batch_size, total_vectors)
             batch = train_vectors[i:batch_end]
 
-            for j, vector in enumerate(batch):
-                try:
-                    current_index = i + j
-                    add_to_redis(current_index, vector)
-
-                except Exception as e:
-                    print(f"Error processing vector {current_index}: {str(e)}")
-                    continue
+            try:
+                add_batch_to_redis(i, batch)
+            except Exception as e:
+                print(f"Error processing vectors {i}-{batch_end - 1}: {str(e)}")
+                continue
 
             if (i + batch_size) % 10000 == 0:
                 print(f"Processed {i + batch_size} vectors")

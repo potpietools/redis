@@ -1,3 +1,7 @@
 wget http://ann-benchmarks.com/glove-100-angular.hdf5
 python insert.py
 python recall.py (use --k <count> optionally, default top-10)
+python recall.py --k 20 --minscore 0.85
+
+`insert.py` now uses `VBATCH` so the dataset loads with fewer round trips, which
+makes it a better fit for demos and quick local benchmarks.
