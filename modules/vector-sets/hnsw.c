@@ -117,7 +117,6 @@
 /* Algorithm parameters. */
 
 #define HNSW_P 0.25         /* Probability of level increase. */
-#define HNSW_MAX_LEVEL 16   /* Max level nodes can reach. */
 #define HNSW_EF_C 200       /* Default size of dynamic candidate list while
                              * inserting a new node, in case 0 is passed to
                              * the 'ef' argument while inserting. This is also
@@ -2940,6 +2939,44 @@ void hnsw_cursor_element_deleted(HNSW *index, hnswNode *deleted) {
 }
 
 /* ============================ Debugging stuff ============================= */
+
+hnswStats hnsw_collect_stats(HNSW *index) {
+    hnswStats stats = {0};
+    if (index == NULL) return stats;
+
+    pthread_rwlock_rdlock(&index->global_lock);
+
+    stats.node_count = index->node_count;
+    stats.max_level = index->max_level;
+
+    hnswNode *current = index->head;
+    while (current) {
+        uint64_t node_total_links = 0;
+
+        stats.total_levels += current->level + 1;
+        if (current->level <= HNSW_MAX_LEVEL)
+            stats.level_histogram[current->level]++;
+
+        for (uint32_t layer = 0; layer <= current->level; layer++) {
+            uint32_t layer_links = current->layers[layer].num_links;
+            stats.total_links += layer_links;
+            node_total_links += layer_links;
+            if (layer == 0) {
+                stats.layer0_links += layer_links;
+                if (layer_links > stats.max_layer0_degree)
+                    stats.max_layer0_degree = layer_links;
+            }
+        }
+
+        if (node_total_links == 0) stats.isolated_nodes++;
+        if (node_total_links > stats.max_links_per_node)
+            stats.max_links_per_node = node_total_links;
+        current = current->next;
+    }
+
+    pthread_rwlock_unlock(&index->global_lock);
+    return stats;
+}
 
 /* Show stats about nodes connections. */
 void hnsw_print_stats(HNSW *index) {
