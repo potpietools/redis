@@ -1,0 +1,25 @@
+{
+    "HELP": {
+        "summary": "Returns helpful text about XDLQ subcommands.",
+        "complexity": "O(1)",
+        "group": "stream",
+        "since": "8.9.0",
+        "arity": 2,
+        "container": "XDLQ",
+        "function": "xdlqCommand",
+        "command_flags": [
+            "LOADING",
+            "STALE"
+        ],
+        "acl_categories": [
+            "STREAM"
+        ],
+        "reply_schema": {
+            "type": "array",
+            "description": "Helpful text about subcommands.",
+            "items": {
+                "type": "string"
+            }
+        }
+    }
+}

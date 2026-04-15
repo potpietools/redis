@@ -89,6 +89,18 @@ typedef struct streamIterator {
 /* Forward declarations */
 typedef struct streamNACK streamNACK;
 
+/* Dead-letter metadata for a stream entry in a consumer group (not in PEL). */
+typedef struct streamDLQRec {
+    sds reason;
+    sds last_consumer;       /* Consumer that last owned the entry when moved. */
+    uint64_t delivery_count_at_move;
+    mstime_t moved_at;
+    mstime_t last_delivery_time; /* delivery_time on the NACK at move. */
+    uint64_t replay_count;
+    mstime_t last_replayed_at;
+    sds last_replay_consumer;
+} streamDLQRec;
+
 /* Consumer group. */
 typedef struct streamCG {
     streamID last_id;       /* Last delivered (not acknowledged) ID for this
@@ -115,6 +127,9 @@ typedef struct streamCG {
                                   PEL time-ordered list. NACKed entries occupy
                                   positions from pel_time_head to pel_nack_tail.
                                   NULL if no NACKed entries exist. */
+    /* COMMIT_MESSAGE (phase 1): "streams: add consumer-group dead-letter state (streamCG.dlq) and lifecycle hooks" */
+    rax *dlq;               /* Dead-letter entries: key = encoded streamID,
+                               value = streamDLQRec. Not in pel / cgroups_ref. */
     rax *consumers;         /* A radix tree representing the consumers by name
                                and their associated representation in the form
                                of streamConsumer structures. */
@@ -202,6 +217,16 @@ void streamKeyLoaded(redisDb *db, robj *key, robj *val);
 void streamKeyRemoved(redisDb *db, robj *key, robj *val);
 
 listNode *streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key);
+
+streamDLQRec *streamDLQRecCreate(stream *s, sds reason, sds last_consumer,
+                                 uint64_t delivery_count_at_move, mstime_t moved_at,
+                                 mstime_t last_delivery_time, uint64_t replay_count,
+                                 mstime_t last_replayed_at, sds last_replay_consumer);
+void streamDLQRecDestroy(stream *s, streamDLQRec *rec);
+int streamCGLookupDlq(streamCG *cg, unsigned char *idkey, streamDLQRec **recptr);
+int streamCGDlqInsert(stream *s, streamCG *cg, unsigned char *idkey, streamDLQRec *rec);
+int streamCGDlqRemove(stream *s, streamCG *cg, unsigned char *idkey);
+void streamCleanupDlqForEntry(stream *s, streamID *id);
 
 /* PEL time list management (used by RDB loading) */
 void pelListInsertSorted(streamCG *cg, streamNACK *nack);

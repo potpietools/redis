@@ -10273,6 +10273,217 @@ struct COMMAND_ARG XDELEX_Args[] = {
 {MAKE_ARG("ids",ARG_TYPE_BLOCK,-1,"IDS",NULL,NULL,CMD_ARG_NONE,2,NULL),.subargs=XDELEX_ids_Subargs},
 };
 
+/********** XDLQ HELP ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ HELP history */
+#define XDLQ_HELP_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ HELP tips */
+#define XDLQ_HELP_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ HELP key specs */
+#define XDLQ_HELP_Keyspecs NULL
+#endif
+
+/********** XDLQ INFO ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ INFO history */
+#define XDLQ_INFO_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ INFO tips */
+const char *XDLQ_INFO_Tips[] = {
+"nondeterministic_output",
+};
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ INFO key specs */
+keySpec XDLQ_INFO_Keyspecs[1] = {
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* XDLQ INFO argument table */
+struct COMMAND_ARG XDLQ_INFO_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("group",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/********** XDLQ LIST ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ LIST history */
+#define XDLQ_LIST_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ LIST tips */
+const char *XDLQ_LIST_Tips[] = {
+"nondeterministic_output",
+};
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ LIST key specs */
+keySpec XDLQ_LIST_Keyspecs[1] = {
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* XDLQ LIST argument table */
+struct COMMAND_ARG XDLQ_LIST_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("group",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("count",ARG_TYPE_INTEGER,-1,"COUNT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("consumer",ARG_TYPE_STRING,-1,"CONSUMER",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("from-id",ARG_TYPE_STRING,-1,"FROM",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("to-id",ARG_TYPE_STRING,-1,"TO",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+};
+
+/********** XDLQ MOVE ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ MOVE history */
+#define XDLQ_MOVE_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ MOVE tips */
+#define XDLQ_MOVE_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ MOVE key specs */
+keySpec XDLQ_MOVE_Keyspecs[1] = {
+{NULL,CMD_KEY_RW|CMD_KEY_UPDATE,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* XDLQ MOVE ids argument table */
+struct COMMAND_ARG XDLQ_MOVE_ids_Subargs[] = {
+{MAKE_ARG("numids",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("id",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_MULTIPLE,0,NULL)},
+};
+
+/* XDLQ MOVE argument table */
+struct COMMAND_ARG XDLQ_MOVE_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("group",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("ids",ARG_TYPE_BLOCK,-1,"IDS",NULL,NULL,CMD_ARG_NONE,2,NULL),.subargs=XDLQ_MOVE_ids_Subargs},
+{MAKE_ARG("reason",ARG_TYPE_STRING,-1,"REASON",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("filter-consumer",ARG_TYPE_STRING,-1,"CONSUMER",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("filter-retrycount",ARG_TYPE_INTEGER,-1,"RETRYCOUNT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("last-consumer-name",ARG_TYPE_STRING,-1,"LASTCONSUMER",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("moved-at-ms",ARG_TYPE_INTEGER,-1,"MOVEDAT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("last-delivery-ms",ARG_TYPE_INTEGER,-1,"LASTDELIVERY",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("delivery-count-at-move",ARG_TYPE_INTEGER,-1,"ATMOVEDELIVERYCOUNT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("replay-count",ARG_TYPE_INTEGER,-1,"DLQREPLAYS",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("last-replayed-at-ms",ARG_TYPE_INTEGER,-1,"LASTREPLAYEDAT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("last-replay-consumer-name",ARG_TYPE_STRING,-1,"LASTREPLAYCONSUMER",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+};
+
+/********** XDLQ PURGE ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ PURGE history */
+#define XDLQ_PURGE_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ PURGE tips */
+#define XDLQ_PURGE_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ PURGE key specs */
+keySpec XDLQ_PURGE_Keyspecs[1] = {
+{NULL,CMD_KEY_RW|CMD_KEY_UPDATE,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* XDLQ PURGE ids argument table */
+struct COMMAND_ARG XDLQ_PURGE_ids_Subargs[] = {
+{MAKE_ARG("numids",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("id",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_MULTIPLE,0,NULL)},
+};
+
+/* XDLQ PURGE argument table */
+struct COMMAND_ARG XDLQ_PURGE_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("group",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("ids",ARG_TYPE_BLOCK,-1,"IDS",NULL,NULL,CMD_ARG_NONE,2,NULL),.subargs=XDLQ_PURGE_ids_Subargs},
+};
+
+/********** XDLQ REPLAY ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ REPLAY history */
+#define XDLQ_REPLAY_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ REPLAY tips */
+#define XDLQ_REPLAY_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ REPLAY key specs */
+keySpec XDLQ_REPLAY_Keyspecs[1] = {
+{NULL,CMD_KEY_RW|CMD_KEY_UPDATE,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* XDLQ REPLAY ids argument table */
+struct COMMAND_ARG XDLQ_REPLAY_ids_Subargs[] = {
+{MAKE_ARG("numids",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("id",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_MULTIPLE,0,NULL)},
+};
+
+/* XDLQ REPLAY argument table */
+struct COMMAND_ARG XDLQ_REPLAY_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("group",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("consumer",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("ids",ARG_TYPE_BLOCK,-1,"IDS",NULL,NULL,CMD_ARG_NONE,2,NULL),.subargs=XDLQ_REPLAY_ids_Subargs},
+{MAKE_ARG("count",ARG_TYPE_INTEGER,-1,"RETRYCOUNT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+};
+
+/* XDLQ command table */
+struct COMMAND_STRUCT XDLQ_Subcommands[] = {
+{MAKE_CMD("help","Returns helpful text about XDLQ subcommands.","O(1)","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_HELP_History,0,XDLQ_HELP_Tips,0,xdlqCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_STREAM,XDLQ_HELP_Keyspecs,0,NULL,0)},
+{MAKE_CMD("info","Returns a summary of dead-letter state for a consumer group.","O(N) where N is the number of dead-lettered entries.","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_INFO_History,0,XDLQ_INFO_Tips,1,xdlqCommand,4,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDLQ_INFO_Keyspecs,1,NULL,2),.args=XDLQ_INFO_Args},
+{MAKE_CMD("list","Lists dead-lettered entries with metadata for a consumer group.","O(N) where N is the number of dead-lettered entries scanned.","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_LIST_History,0,XDLQ_LIST_Tips,1,xdlqCommand,-4,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDLQ_LIST_Keyspecs,1,NULL,6),.args=XDLQ_LIST_Args},
+{MAKE_CMD("move","Moves pending entries from the PEL into the group's dead-letter queue.","O(log N) per message ID with N the size of the group PEL.","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_MOVE_History,0,XDLQ_MOVE_Tips,0,xdlqCommand,-9,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDLQ_MOVE_Keyspecs,1,NULL,13),.args=XDLQ_MOVE_Args},
+{MAKE_CMD("purge","Removes dead-letter metadata for the given IDs without re-adding them to the PEL.","O(log N) per message ID.","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_PURGE_History,0,XDLQ_PURGE_Tips,0,xdlqCommand,-7,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDLQ_PURGE_Keyspecs,1,NULL,3),.args=XDLQ_PURGE_Args},
+{MAKE_CMD("replay","Removes entries from the dead-letter queue and attaches them to a consumer PEL.","O(log N) per message ID.","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_REPLAY_History,0,XDLQ_REPLAY_Tips,0,xdlqCommand,-8,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDLQ_REPLAY_Keyspecs,1,NULL,5),.args=XDLQ_REPLAY_Args},
+{0}
+};
+
+/********** XDLQ ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* XDLQ history */
+#define XDLQ_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* XDLQ tips */
+#define XDLQ_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* XDLQ key specs */
+#define XDLQ_Keyspecs NULL
+#endif
+
 /********** XGROUP CREATE ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -10575,6 +10786,7 @@ commandHistory XINFO_STREAM_History[] = {
 {"7.2.0","Added the `active-time` field, and changed the meaning of `seen-time`."},
 {"8.6.0","Added the `idmp-duration`, `idmp-maxsize`, `pids-tracked`, `iids-tracked`, `iids-added` and `iids-duplicates` fields for IDMP tracking."},
 {"8.8.0","Added the `nacked-count` field to consumer groups in `FULL` output."},
+{"8.9.0","Added the `dlq-count`, `first-dlq-id`, and `last-dlq-id` fields to consumer groups in `FULL` output."},
 };
 #endif
 
@@ -10607,7 +10819,7 @@ struct COMMAND_STRUCT XINFO_Subcommands[] = {
 {MAKE_CMD("consumers","Returns a list of the consumers in a consumer group.","O(1)","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XINFO_CONSUMERS_History,1,XINFO_CONSUMERS_Tips,1,xinfoCommand,4,CMD_READONLY,ACL_CATEGORY_STREAM,XINFO_CONSUMERS_Keyspecs,1,NULL,2),.args=XINFO_CONSUMERS_Args},
 {MAKE_CMD("groups","Returns a list of the consumer groups of a stream.","O(1)","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XINFO_GROUPS_History,1,XINFO_GROUPS_Tips,0,xinfoCommand,3,CMD_READONLY,ACL_CATEGORY_STREAM,XINFO_GROUPS_Keyspecs,1,NULL,1),.args=XINFO_GROUPS_Args},
 {MAKE_CMD("help","Returns helpful text about the different subcommands.","O(1)","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XINFO_HELP_History,0,XINFO_HELP_Tips,0,xinfoCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_STREAM,XINFO_HELP_Keyspecs,0,NULL,0)},
-{MAKE_CMD("stream","Returns information about a stream.","O(1)","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XINFO_STREAM_History,5,XINFO_STREAM_Tips,0,xinfoCommand,-3,CMD_READONLY,ACL_CATEGORY_STREAM,XINFO_STREAM_Keyspecs,1,NULL,2),.args=XINFO_STREAM_Args},
+{MAKE_CMD("stream","Returns information about a stream.","O(1)","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XINFO_STREAM_History,6,XINFO_STREAM_Tips,0,xinfoCommand,-3,CMD_READONLY,ACL_CATEGORY_STREAM,XINFO_STREAM_Keyspecs,1,NULL,2),.args=XINFO_STREAM_Args},
 {0}
 };
 
@@ -12023,6 +12235,7 @@ struct COMMAND_STRUCT redisCommandTable[] = {
 {MAKE_CMD("xclaim","Changes, or acquires, ownership of a message in a consumer group, as if the message was delivered a consumer group member.","O(log N) with N being the number of messages in the PEL of the consumer group.","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XCLAIM_History,0,XCLAIM_Tips,1,xclaimCommand,-6,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XCLAIM_Keyspecs,1,NULL,11),.args=XCLAIM_Args},
 {MAKE_CMD("xdel","Returns the number of messages after removing them from a stream.","O(1) for each single item to delete in the stream, regardless of the stream size.","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDEL_History,0,XDEL_Tips,0,xdelCommand,-3,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDEL_Keyspecs,1,NULL,2),.args=XDEL_Args},
 {MAKE_CMD("xdelex","Deletes one or multiple entries from the stream.","O(1) for each single item to delete in the stream, regardless of the stream size.","8.2.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDELEX_History,0,XDELEX_Tips,0,xdelexCommand,-5,CMD_WRITE|CMD_FAST,ACL_CATEGORY_STREAM,XDELEX_Keyspecs,1,NULL,3),.args=XDELEX_Args},
+{MAKE_CMD("xdlq","A container for stream consumer-group dead-letter (XDLQ) commands.","Depends on subcommand.","8.9.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XDLQ_History,0,XDLQ_Tips,0,NULL,-2,0,0,XDLQ_Keyspecs,0,NULL,0),.subcommands=XDLQ_Subcommands},
 {MAKE_CMD("xgroup","A container for consumer groups commands.","Depends on subcommand.","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XGROUP_History,0,XGROUP_Tips,0,NULL,-2,0,0,XGROUP_Keyspecs,0,NULL,0),.subcommands=XGROUP_Subcommands},
 {MAKE_CMD("xidmprecord","An internal command for setting IDMP metadata on an existing stream message.","O(1)","8.6.2",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XIDMPRECORD_History,0,XIDMPRECORD_Tips,0,xidmprecordCommand,5,CMD_WRITE|CMD_DENYOOM|CMD_FAST,ACL_CATEGORY_STREAM,XIDMPRECORD_Keyspecs,1,NULL,4),.args=XIDMPRECORD_Args},
 {MAKE_CMD("xinfo","A container for stream introspection commands.","Depends on subcommand.","5.0.0",CMD_DOC_NONE,NULL,NULL,"stream",COMMAND_GROUP_STREAM,XINFO_History,0,XINFO_Tips,0,NULL,-2,0,0,XINFO_Keyspecs,0,NULL,0),.subcommands=XINFO_Subcommands},
