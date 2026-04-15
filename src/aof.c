@@ -2254,6 +2254,65 @@ int rioWriteStreamIdmpEntry(rio *r, robj *key, const char *pid, size_t pid_len, 
     return 1;
 }
 
+/* COMMIT_MESSAGE (phase 3): "streams: AOF rewrite emits XDLQ MOVE with full DLQ metadata" */
+/* DLQ IDs are not in the PEL; emit XCLAIM ... FORCE first so MOVE can run. */
+static int rioWriteStreamDlqClaimForce(rio *r, robj *key, const char *groupname, size_t groupname_len,
+        unsigned char *rawid, streamDLQRec *rec) {
+    streamID id;
+    streamDecodeID(rawid, &id);
+    /* Placeholder consumer for rewrite-only XCLAIM FORCE (PEL entry is removed by the following XDLQ MOVE). */
+    const char *cons = "__redis_dlq_rw__";
+    size_t consl = 16;
+    if (rioWriteBulkCount(r,'*',12) == 0) return 0;
+    if (rioWriteBulkString(r,"XCLAIM",6) == 0) return 0;
+    if (rioWriteBulkObject(r,key) == 0) return 0;
+    if (rioWriteBulkString(r,groupname,groupname_len) == 0) return 0;
+    if (rioWriteBulkString(r,cons,consl) == 0) return 0;
+    if (rioWriteBulkString(r,"0",1) == 0) return 0;
+    if (rioWriteBulkStreamID(r,&id) == 0) return 0;
+    if (rioWriteBulkString(r,"TIME",4) == 0) return 0;
+    if (rioWriteBulkLongLong(r,rec->last_delivery_time) == 0) return 0;
+    if (rioWriteBulkString(r,"RETRYCOUNT",10) == 0) return 0;
+    if (rioWriteBulkLongLong(r,(long long)rec->delivery_count_at_move) == 0) return 0;
+    if (rioWriteBulkString(r,"JUSTID",6) == 0) return 0;
+    if (rioWriteBulkString(r,"FORCE",5) == 0) return 0;
+    return 1;
+}
+
+/* XDLQ MOVE <key> <group> IDS 1 <id> REASON ... optional metadata tokens (see xdlqCommand). */
+int rioWriteStreamDlqMove(rio *r, robj *key, const char *groupname, size_t groupname_len,
+ unsigned char *rawid, streamDLQRec *rec) {
+    streamID id;
+    streamDecodeID(rawid, &id);
+    if (rioWriteBulkCount(r,'*',23) == 0) return 0;
+    if (rioWriteBulkString(r,"XDLQ",4) == 0) return 0;
+    if (rioWriteBulkString(r,"MOVE",4) == 0) return 0;
+    if (rioWriteBulkObject(r,key) == 0) return 0;
+    if (rioWriteBulkString(r,groupname,groupname_len) == 0) return 0;
+    if (rioWriteBulkString(r,"IDS",3) == 0) return 0;
+    if (rioWriteBulkLongLong(r,1) == 0) return 0;
+    if (rioWriteBulkStreamID(r,&id) == 0) return 0;
+    if (rioWriteBulkString(r,"REASON",6) == 0) return 0;
+    if (rioWriteBulkString(r,rec->reason,sdslen(rec->reason)) == 0) return 0;
+    if (rioWriteBulkString(r,"LASTCONSUMER",12) == 0) return 0;
+    if (rioWriteBulkString(r,rec->last_consumer,sdslen(rec->last_consumer)) == 0) return 0;
+    if (rioWriteBulkString(r,"MOVEDAT",7) == 0) return 0;
+    if (rioWriteBulkLongLong(r,rec->moved_at) == 0) return 0;
+    if (rioWriteBulkString(r,"LASTDELIVERY",12) == 0) return 0;
+    if (rioWriteBulkLongLong(r,rec->last_delivery_time) == 0) return 0;
+    if (rioWriteBulkString(r,"ATMOVEDELIVERYCOUNT",19) == 0) return 0;
+    if (rioWriteBulkLongLong(r,(long long)rec->delivery_count_at_move) == 0) return 0;
+    if (rioWriteBulkString(r,"DLQREPLAYS",10) == 0) return 0;
+    if (rioWriteBulkLongLong(r,(long long)rec->replay_count) == 0) return 0;
+    if (rioWriteBulkString(r,"LASTREPLAYEDAT",14) == 0) return 0;
+    if (rioWriteBulkLongLong(r,rec->last_replayed_at) == 0) return 0;
+    if (rioWriteBulkString(r,"LASTREPLAYCONSUMER",18) == 0) return 0;
+    size_t lrc_len = rec->last_replay_consumer ? sdslen(rec->last_replay_consumer) : 0;
+    char *lrc = rec->last_replay_consumer ? rec->last_replay_consumer : "";
+    if (rioWriteBulkString(r,lrc,lrc_len) == 0) return 0;
+    return 1;
+}
+
 /* Emit the commands needed to rebuild a stream object.
  * The function returns 0 on error, 1 on success. */
 int rewriteStreamObject(rio *r, robj *key, robj *o) {
@@ -2419,6 +2478,25 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
                     }
                     nack = next;
                 }
+            }
+
+            if (group->dlq && raxSize(group->dlq) > 0) {
+                raxIterator ri_dlq;
+                raxStart(&ri_dlq, group->dlq);
+                raxSeek(&ri_dlq, "^", NULL, 0);
+                while (raxNext(&ri_dlq)) {
+                    streamDLQRec *drec = ri_dlq.data;
+                    if (rioWriteStreamDlqClaimForce(r, key, (char*)ri.key, ri.key_len,
+                            ri_dlq.key, drec) == 0 ||
+                        rioWriteStreamDlqMove(r, key, (char*)ri.key, ri.key_len,
+                            ri_dlq.key, drec) == 0)
+                    {
+                        raxStop(&ri_dlq);
+                        raxStop(&ri);
+                        return 0;
+                    }
+                }
+                raxStop(&ri_dlq);
             }
         }
         raxStop(&ri);
