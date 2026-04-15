@@ -1,0 +1,52 @@
+{
+    "INFO": {
+        "summary": "Returns a summary of dead-letter state for a consumer group.",
+        "complexity": "O(N) where N is the number of dead-lettered entries.",
+        "group": "stream",
+        "since": "8.9.0",
+        "arity": 4,
+        "container": "XDLQ",
+        "function": "xdlqCommand",
+        "command_flags": [
+            "WRITE",
+            "FAST"
+        ],
+        "acl_categories": [
+            "STREAM"
+        ],
+        "command_tips": [
+            "NONDETERMINISTIC_OUTPUT"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "ACCESS"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 2
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "group",
+                "type": "string"
+            }
+        ]
+    }
+}

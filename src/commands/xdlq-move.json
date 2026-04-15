@@ -1,0 +1,124 @@
+{
+    "MOVE": {
+        "summary": "Moves pending entries from the PEL into the group's dead-letter queue.",
+        "complexity": "O(log N) per message ID with N the size of the group PEL.",
+        "group": "stream",
+        "since": "8.9.0",
+        "arity": -9,
+        "container": "XDLQ",
+        "function": "xdlqCommand",
+        "command_flags": [
+            "WRITE",
+            "FAST"
+        ],
+        "acl_categories": [
+            "STREAM"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "UPDATE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 2
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "group",
+                "type": "string"
+            },
+            {
+                "name": "ids",
+                "token": "IDS",
+                "type": "block",
+                "arguments": [
+                    {
+                        "name": "numids",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "id",
+                        "type": "string",
+                        "multiple": true
+                    }
+                ]
+            },
+            {
+                "name": "reason",
+                "token": "REASON",
+                "type": "string"
+            },
+            {
+                "token": "CONSUMER",
+                "name": "filter-consumer",
+                "type": "string",
+                "optional": true
+            },
+            {
+                "token": "RETRYCOUNT",
+                "name": "filter-retrycount",
+                "type": "integer",
+                "optional": true
+            },
+            {
+                "token": "LASTCONSUMER",
+                "name": "last-consumer-name",
+                "type": "string",
+                "optional": true
+            },
+            {
+                "token": "MOVEDAT",
+                "name": "moved-at-ms",
+                "type": "integer",
+                "optional": true
+            },
+            {
+                "token": "LASTDELIVERY",
+                "name": "last-delivery-ms",
+                "type": "integer",
+                "optional": true
+            },
+            {
+                "token": "ATMOVEDELIVERYCOUNT",
+                "name": "delivery-count-at-move",
+                "type": "integer",
+                "optional": true
+            },
+            {
+                "token": "DLQREPLAYS",
+                "name": "replay-count",
+                "type": "integer",
+                "optional": true
+            },
+            {
+                "token": "LASTREPLAYEDAT",
+                "name": "last-replayed-at-ms",
+                "type": "integer",
+                "optional": true
+            },
+            {
+                "token": "LASTREPLAYCONSUMER",
+                "name": "last-replay-consumer-name",
+                "type": "string",
+                "optional": true
+            }
+        ]
+    }
+}
