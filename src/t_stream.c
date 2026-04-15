@@ -330,6 +330,27 @@ robj *streamDup(robj *o) {
             raxStop(&ri_cpel);
         }
         raxStop(&ri_consumers);
+
+        /* Dead-letter queue (XDLQ): duplicate metadata only; entries are not in PEL. */
+        if (cg->dlq) {
+            raxIterator ri_dlq;
+            raxStart(&ri_dlq, cg->dlq);
+            raxSeek(&ri_dlq, "^", NULL, 0);
+            while (raxNext(&ri_dlq)) {
+                streamDLQRec *src = ri_dlq.data;
+                streamDLQRec *copy = streamDLQRecCreate(new_s,
+                    sdsdup(src->reason),
+                    src->last_consumer ? sdsdup(src->last_consumer) : NULL,
+                    src->delivery_count_at_move,
+                    src->moved_at,
+                    src->last_delivery_time,
+                    src->replay_count,
+                    src->last_replayed_at,
+                    src->last_replay_consumer ? sdsdup(src->last_replay_consumer) : NULL);
+                serverAssert(streamCGDlqInsert(new_s, new_cg, ri_dlq.key, copy));
+            }
+            raxStop(&ri_dlq);
+        }
     }
     raxStop(&ri_cgroups);
     return sobj;
@@ -3154,9 +3175,87 @@ void streamUnlinkEntryFromCGroupRef(stream *s, streamNACK *na, unsigned char *ke
     }
 }
 
+streamDLQRec *streamDLQRecCreate(stream *s, sds reason, sds last_consumer,
+                                 uint64_t delivery_count_at_move, mstime_t moved_at,
+                                 mstime_t last_delivery_time, uint64_t replay_count,
+                                 mstime_t last_replayed_at, sds last_replay_consumer) {
+    size_t usable;
+    streamDLQRec *rec = zmalloc_usable(sizeof(*rec), &usable);
+    s->alloc_size += usable;
+    rec->reason = reason;
+    rec->last_consumer = last_consumer;
+    rec->delivery_count_at_move = delivery_count_at_move;
+    rec->moved_at = moved_at;
+    rec->last_delivery_time = last_delivery_time;
+    rec->replay_count = replay_count;
+    rec->last_replayed_at = last_replayed_at;
+    rec->last_replay_consumer = last_replay_consumer;
+    if (reason) s->alloc_size += sdsAllocSize(reason);
+    if (last_consumer) s->alloc_size += sdsAllocSize(last_consumer);
+    if (last_replay_consumer) s->alloc_size += sdsAllocSize(last_replay_consumer);
+    return rec;
+}
+
+void streamDLQRecDestroy(stream *s, streamDLQRec *rec) {
+    if (rec == NULL) return;
+    size_t usable;
+    if (rec->reason) {
+        s->alloc_size -= sdsAllocSize(rec->reason);
+        sdsfree(rec->reason);
+    }
+    if (rec->last_consumer) {
+        s->alloc_size -= sdsAllocSize(rec->last_consumer);
+        sdsfree(rec->last_consumer);
+    }
+    if (rec->last_replay_consumer) {
+        s->alloc_size -= sdsAllocSize(rec->last_replay_consumer);
+        sdsfree(rec->last_replay_consumer);
+    }
+    zfree_usable(rec, &usable);
+    s->alloc_size -= usable;
+}
+
+int streamCGLookupDlq(streamCG *cg, unsigned char *idkey, streamDLQRec **recptr) {
+    if (!cg->dlq) return 0;
+    return raxFind(cg->dlq, idkey, sizeof(streamID), (void **)recptr);
+}
+
+int streamCGDlqInsert(stream *s, streamCG *cg, unsigned char *idkey, streamDLQRec *rec) {
+    if (cg->dlq == NULL)
+        cg->dlq = raxNewWithMetadata(0, &s->alloc_size);
+    return raxTryInsert(cg->dlq, idkey, sizeof(streamID), rec, NULL);
+}
+
+int streamCGDlqRemove(stream *s, streamCG *cg, unsigned char *idkey) {
+    if (!cg->dlq) return 0;
+    void *old = NULL;
+    int ret = raxRemove(cg->dlq, idkey, sizeof(streamID), &old);
+    if (ret && old) streamDLQRecDestroy(s, old);
+    if (ret && raxSize(cg->dlq) == 0) {
+        raxFree(cg->dlq);
+        cg->dlq = NULL;
+    }
+    return ret;
+}
+
+/* Remove DLQ record for id from every consumer group on the stream. */
+void streamCleanupDlqForEntry(stream *s, streamID *id) {
+    if (!s->cgroups) return;
+    unsigned char buf[sizeof(streamID)];
+    streamEncodeID(buf, id);
+    raxIterator ri;
+    raxStart(&ri, s->cgroups);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        streamCG *cg = ri.data;
+        streamCGDlqRemove(s, cg, buf);
+    }
+    raxStop(&ri);
+}
+
 /* Remove all consumer group references to a specific stream message. */
 void streamCleanupEntryCGroupRefs(stream *s, streamID *id) {
-    if (!s->cgroups_ref) return;
+    if (!s->cgroups_ref) goto cleanup_dlq;
     list *cglist;
     listIter li;
     listNode *ln;
@@ -3165,7 +3264,7 @@ void streamCleanupEntryCGroupRefs(stream *s, streamID *id) {
 
     /* If message is not in any consumer group, nothing to do */
     if (!raxFind(s->cgroups_ref, buf, sizeof(streamID), (void **)&cglist))
-        return;
+        goto cleanup_dlq;
 
     listRewind(cglist, &li);
     while ((ln = listNext(&li))) {
@@ -3187,6 +3286,8 @@ void streamCleanupEntryCGroupRefs(stream *s, streamID *id) {
 
     raxRemove(s->cgroups_ref, buf, sizeof(streamID), NULL);
     listRelease(cglist);
+cleanup_dlq:
+    streamCleanupDlqForEntry(s, id);
 }
 
 /* Check if a stream entry is still referenced by any consumer group.
@@ -3221,10 +3322,26 @@ int streamEntryIsReferenced(stream *s, streamID *id) {
         return 1;
 
     /* Check if the message is in any consumer group's PEL */
-    if (!s->cgroups_ref) return 0;
     unsigned char buf[sizeof(streamID)];
     streamEncodeID(buf, id);
-    return raxFind(s->cgroups_ref, buf, sizeof(streamID), NULL);
+    if (s->cgroups_ref && raxFind(s->cgroups_ref, buf, sizeof(streamID), NULL))
+        return 1;
+
+    /* Dead-letter entries keep the stream row from being treated as free. */
+    if (s->cgroups) {
+        raxIterator ri;
+        raxStart(&ri, s->cgroups);
+        raxSeek(&ri, "^", NULL, 0);
+        while (raxNext(&ri)) {
+            streamCG *cg = ri.data;
+            if (cg->dlq && raxFind(cg->dlq, buf, sizeof(streamID), NULL)) {
+                raxStop(&ri);
+                return 1;
+            }
+        }
+        raxStop(&ri);
+    }
+    return 0;
 }
 
 /* Create a NACK entry setting the delivery count to 1 and the delivery
@@ -3313,6 +3430,7 @@ streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, lo
     cg->pel_time_head = NULL;
     cg->pel_time_tail = NULL;
     cg->pel_nack_tail = NULL;
+    cg->dlq = NULL;
     cg->consumers = raxNewWithMetadata(0, &s->alloc_size);
     cg->last_id.ms = 0;
     cg->last_id.seq = 0;
@@ -3323,6 +3441,14 @@ streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, lo
 }
 
 /* Free a consumer group and all its associated data. */
+typedef struct {
+    stream *s;
+} streamDLQFreeCtx;
+
+static void streamDLQFreeGeneric(void *rec, void *ctx) {
+    streamDLQRecDestroy(((streamDLQFreeCtx *)ctx)->s, rec);
+}
+
 static void streamFreeCG(stream *s, streamCG *cg) {
     /* Free the pel, unlinking each NACK from the time list in the callback */
     streamFreeNACKCtx ctx = {s, cg};
@@ -3330,6 +3456,12 @@ static void streamFreeCG(stream *s, streamCG *cg) {
     
     /* pel_time_head/tail/pel_nack_tail should now be NULL after unlinking all NACKs */
     serverAssert(cg->pel_time_head == NULL && cg->pel_time_tail == NULL && cg->pel_nack_tail == NULL);
+
+    if (cg->dlq) {
+        streamDLQFreeCtx dctx = {s};
+        raxFreeWithCbAndContext(cg->dlq, streamDLQFreeGeneric, &dctx);
+        cg->dlq = NULL;
+    }
     
     raxFreeWithCbAndContext(cg->consumers, streamFreeConsumerGeneric, s);
     size_t usable;
@@ -3957,6 +4089,8 @@ void xnackCommand(client *c) {
              * entry exists, otherwise skip silently (same as XCLAIM). */
             if (!streamEntryExists(s, &ids[j]))
                 continue;
+            if (streamCGLookupDlq(group, buf, NULL))
+                continue;
             streamNACK *nack = streamCreateNACK(s, NULL, &ids[j]);
             
             /* streamCreateNACK() initialises delivery_count to 1 (a real
@@ -3988,6 +4122,569 @@ void xnackCommand(client *c) {
 
 cleanup:
     if (ids != static_ids) zfree(ids);
+}
+
+/*
+ * COMMIT_MESSAGE (phase 2): "streams: add XDLQ container command (HELP/MOVE/LIST/INFO/REPLAY/PURGE)"
+ * COMMIT_MESSAGE (phase 3): "streams: wire XDLQ to RDB LISTPACKS_6, AOF rewrite, redis-check-rdb, command tables"
+ * COMMIT_MESSAGE (phase 4): "tests/docs: XDLQ Tcl tests and XINFO STREAM command metadata"
+ * See also phase-1 note on streamCG.dlq in stream.h / streamCreateCG / RDB_TYPE_STREAM_LISTPACKS_6.
+ *
+ * XDLQ <subcommand> ... — dead-letter workflow for stream consumer groups.
+ */
+void xdlqCommand(client *c) {
+    if (c->argc < 2) {
+        addReplyErrorArity(c);
+        return;
+    }
+
+    char *sub = c->argv[1]->ptr;
+    if (!strcasecmp(sub, "HELP") && c->argc == 2) {
+        const char *help[] = {
+"MOVE <key> <group> IDS <numids> <id...> REASON <reason> [CONSUMER <name>] [RETRYCOUNT <n>]",
+"    Move pending entries to the group's dead-letter queue (not claimable until REPLAY).",
+" Optional CONSUMER requires the entry to be owned by that consumer.",
+"    Optional RETRYCOUNT requires delivery_count to match.",
+"LIST <key> <group> [COUNT <n>] [CONSUMER <name>] [FROM <id>] [TO <id>]",
+"    List dead-letter entries with metadata.",
+"INFO <key> <group>",
+"    Summary: dlq-count, id bounds, ages, total replay counter sum.",
+"REPLAY <key> <group> <consumer> IDS <numids> <id...> [RETRYCOUNT <n>]",
+"    Remove from DLQ and attach to consumer PEL (fresh delivery_count unless RETRYCOUNT).",
+"PURGE <key> <group> IDS <numids> <id...>",
+"    Drop DLQ metadata without re-adding to PEL.",
+NULL
+        };
+        addReplyHelp(c, help);
+        return;
+    }
+
+    if (c->argc < 4) {
+        addReplySubcommandSyntaxError(c);
+        return;
+    }
+
+    robj *keyobj = c->argv[2];
+    sds grpname = c->argv[3]->ptr;
+    kvobj *kv = lookupKeyWrite(c->db, keyobj);
+    if (kv == NULL || (checkType(c, kv, OBJ_STREAM))) return;
+    stream *s = kv->ptr;
+    streamCG *group = streamLookupCG(s, grpname);
+    if (group == NULL) {
+        addReplyErrorFormat(c, "-NOGROUP No such key '%s' or consumer "
+ "group '%s'", (char*)keyobj->ptr, (char*)grpname);
+        return;
+    }
+
+    if (!strcasecmp(sub, "MOVE")) {
+        if (c->argc < 9) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
+        if (strcasecmp(c->argv[4]->ptr, "IDS")) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
+        long long numids_ll;
+        if (getRangeLongFromObjectOrReply(c, c->argv[5], 1, 1024, &numids_ll,
+ "numids must be between 1 and 1024") != C_OK)
+            return;
+        int numids = (int)numids_ll;
+        int ids_start = 6;
+        if (c->argc < ids_start + numids + 2) {
+            addReplyErrorArity(c);
+            return;
+        }
+        int pos = ids_start + numids;
+        if (strcasecmp(c->argv[pos]->ptr, "REASON") || pos + 1 >= c->argc) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
+        robj *reasonobj = c->argv[pos + 1];
+        int opt = pos + 2;
+
+        robj *filter_consumer = NULL;
+        long long filter_retrycount = -1;
+        sds meta_last_consumer = NULL;
+        long long meta_moved_at = -1;
+        long long meta_last_delivery = -1;
+        long long meta_dc_at_move = -1;
+        long long meta_replay_count = -1;
+        long long meta_last_replayed = -1;
+        sds meta_last_replay_cons = NULL;
+
+        while (opt < c->argc) {
+            char *o = c->argv[opt]->ptr;
+            if (!strcasecmp(o, "CONSUMER") && opt + 1 < c->argc) {
+                filter_consumer = c->argv[opt + 1];
+                opt += 2;
+            } else if (!strcasecmp(o, "RETRYCOUNT") && opt + 1 < c->argc) {
+                if (getLongLongFromObjectOrReply(c, c->argv[opt + 1], &filter_retrycount,
+                        NULL) != C_OK) {
+                    return;
+                }
+                if (filter_retrycount < 0) {
+                    addReplyError(c, "RETRYCOUNT must be >= 0");
+                    return;
+                }
+                opt += 2;
+            } else if (!strcasecmp(o, "LASTCONSUMER") && opt + 1 < c->argc) {
+                if (meta_last_consumer) sdsfree(meta_last_consumer);
+                meta_last_consumer = sdsdup(c->argv[opt + 1]->ptr);
+                opt += 2;
+            } else if (!strcasecmp(o, "MOVEDAT") && opt + 1 < c->argc) {
+                if (getLongLongFromObjectOrReply(c, c->argv[opt + 1], &meta_moved_at,
+                        NULL) != C_OK) {
+                    if (meta_last_consumer) sdsfree(meta_last_consumer);
+                    return;
+                }
+                opt += 2;
+            } else if (!strcasecmp(o, "LASTDELIVERY") && opt + 1 < c->argc) {
+                if (getLongLongFromObjectOrReply(c, c->argv[opt + 1], &meta_last_delivery,
+                        NULL) != C_OK) {
+                    if (meta_last_consumer) sdsfree(meta_last_consumer);
+                    return;
+                }
+                opt += 2;
+            } else if (!strcasecmp(o, "ATMOVEDELIVERYCOUNT") && opt + 1 < c->argc) {
+                if (getLongLongFromObjectOrReply(c, c->argv[opt + 1], &meta_dc_at_move,
+                        NULL) != C_OK) {
+                    if (meta_last_consumer) sdsfree(meta_last_consumer);
+                    return;
+                }
+                opt += 2;
+            } else if (!strcasecmp(o, "DLQREPLAYS") && opt + 1 < c->argc) {
+                if (getLongLongFromObjectOrReply(c, c->argv[opt + 1], &meta_replay_count,
+                        NULL) != C_OK) {
+                    if (meta_last_consumer) sdsfree(meta_last_consumer);
+                    return;
+                }
+                opt += 2;
+            } else if (!strcasecmp(o, "LASTREPLAYEDAT") && opt + 1 < c->argc) {
+                if (getLongLongFromObjectOrReply(c, c->argv[opt + 1], &meta_last_replayed,
+                        NULL) != C_OK) {
+                    if (meta_last_consumer) sdsfree(meta_last_consumer);
+                    if (meta_last_replay_cons) sdsfree(meta_last_replay_cons);
+                    return;
+                }
+                opt += 2;
+            } else if (!strcasecmp(o, "LASTREPLAYCONSUMER") && opt + 1 < c->argc) {
+                if (meta_last_replay_cons) sdsfree(meta_last_replay_cons);
+                meta_last_replay_cons = sdsdup(c->argv[opt + 1]->ptr);
+                opt += 2;
+            } else {
+                if (meta_last_consumer) sdsfree(meta_last_consumer);
+                if (meta_last_replay_cons) sdsfree(meta_last_replay_cons);
+                addReplySubcommandSyntaxError(c);
+                return;
+            }
+        }
+
+        streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
+        streamID *ids = static_ids;
+        if (numids > STREAMID_STATIC_VECTOR_LEN)
+            ids = zmalloc(sizeof(streamID) * numids);
+        for (int j = 0; j < numids; j++) {
+            if (streamParseStrictIDOrReply(c, c->argv[ids_start + j], &ids[j], 0, NULL) != C_OK) {
+                if (meta_last_consumer) sdsfree(meta_last_consumer);
+                if (meta_last_replay_cons) sdsfree(meta_last_replay_cons);
+                if (ids != static_ids) zfree(ids);
+                return;
+            }
+        }
+
+        size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+        void *replylen = addReplyDeferredLen(c);
+        long nreply = 0;
+        mstime_t now = commandTimeSnapshot();
+
+        for (int j = 0; j < numids; j++) {
+            unsigned char buf[sizeof(streamID)];
+            streamEncodeID(buf, &ids[j]);
+            streamDLQRec *existing = NULL;
+            if (streamCGLookupDlq(group, buf, &existing)) {
+                addReplyBulkCString(c, "already-dead-lettered");
+                nreply++;
+                continue;
+            }
+            if (!streamEntryExists(s, &ids[j])) {
+                void *result;
+                if (raxFind(group->pel, buf, sizeof(buf), &result)) {
+                    streamNACK *nack = result;
+                    pelListUnlink(group, nack);
+                    raxRemove(group->pel, buf, sizeof(buf), NULL);
+                    if (nack->consumer)
+                        raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+                    streamDestroyNACK(s, nack, buf);
+                    server.dirty++;
+                }
+                addReplyBulkCString(c, "deleted-from-stream");
+                nreply++;
+                continue;
+            }
+            void *result;
+            if (!raxFind(group->pel, buf, sizeof(buf), &result)) {
+                addReplyBulkCString(c, "not-pending");
+                nreply++;
+                continue;
+            }
+            streamNACK *nack = result;
+            if (filter_consumer) {
+                if (nack->consumer == NULL ||
+                    sdslen(nack->consumer->name) != sdslen(filter_consumer->ptr) ||
+                    memcmp(nack->consumer->name, filter_consumer->ptr,
+                           sdslen(filter_consumer->ptr)))
+ {
+                    addReplyBulkCString(c, "consumer-mismatch");
+                    nreply++;
+                    continue;
+                }
+            }
+            if (filter_retrycount >= 0 &&
+                (long long)nack->delivery_count != filter_retrycount) {
+                addReplyBulkCString(c, "retrycount-mismatch");
+                nreply++;
+                continue;
+            }
+
+            sds store_last_c = NULL;
+            if (meta_last_consumer) {
+                store_last_c = meta_last_consumer;
+                meta_last_consumer = NULL;
+            } else if (nack->consumer) {
+                store_last_c = sdsdup(nack->consumer->name);
+            } else {
+                store_last_c = sdsempty();
+            }
+
+            mstime_t store_moved = meta_moved_at >= 0 ? meta_moved_at : now;
+            mstime_t store_lastdel = meta_last_delivery >= 0 ? meta_last_delivery : nack->delivery_time;
+            uint64_t store_dc = meta_dc_at_move >= 0 ? (uint64_t)meta_dc_at_move : nack->delivery_count;
+            uint64_t store_replays = meta_replay_count >= 0 ? (uint64_t)meta_replay_count : 0;
+            mstime_t store_lr = meta_last_replayed >= 0 ? meta_last_replayed : 0;
+            sds store_lrc = meta_last_replay_cons;
+            meta_last_replay_cons = NULL;
+
+            pelListUnlink(group, nack);
+            raxRemove(group->pel, buf, sizeof(buf), NULL);
+            if (nack->consumer)
+                raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+            streamDestroyNACK(s, nack, buf);
+
+            streamDLQRec *rec = streamDLQRecCreate(s, sdsdup(reasonobj->ptr), store_last_c,
+ store_dc, store_moved, store_lastdel, store_replays,
+                    store_lr, store_lrc);
+            if (!streamCGDlqInsert(s, group, buf, rec)) {
+                streamDLQRecDestroy(s, rec);
+                addReplyBulkCString(c, "error");
+                nreply++;
+                continue;
+            }
+            addReplyBulkCString(c, "moved");
+            nreply++;
+            server.dirty++;
+        }
+
+        if (meta_last_consumer) sdsfree(meta_last_consumer);
+        if (meta_last_replay_cons) sdsfree(meta_last_replay_cons);
+        if (ids != static_ids) zfree(ids);
+
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(keyobj->ptr), kv, old_alloc, kvobjAllocSize(kv));
+        if (nreply > 0) {
+            keyModified(c, c->db, keyobj, kv, 0);
+            notifyKeyspaceEvent(NOTIFY_STREAM, "xdlq-move", keyobj, c->db->id);
+        }
+        setDeferredArrayLen(c, replylen, nreply);
+        return;
+    }
+
+    if (!strcasecmp(sub, "LIST")) {
+        long long count = 100;
+        robj *filter_consumer = NULL;
+        streamID from_id = {0, 0};
+        streamID to_id = {UINT64_MAX, UINT64_MAX};
+        int have_from = 0, have_to = 0;
+        for (int i = 4; i < c->argc; i++) {
+            char *o = c->argv[i]->ptr;
+            if (!strcasecmp(o, "COUNT") && i + 1 < c->argc) {
+                if (getRangeLongFromObjectOrReply(c, c->argv[i + 1], 1, 10000,
+                        &count, NULL) != C_OK)
+                    return;
+                i++;
+            } else if (!strcasecmp(o, "CONSUMER") && i + 1 < c->argc) {
+                filter_consumer = c->argv[i + 1];
+                i++;
+            } else if (!strcasecmp(o, "FROM") && i + 1 < c->argc) {
+                if (streamParseStrictIDOrReply(c, c->argv[i + 1], &from_id, 0, NULL) != C_OK)
+                    return;
+                have_from = 1;
+                i++;
+            } else if (!strcasecmp(o, "TO") && i + 1 < c->argc) {
+                if (streamParseStrictIDOrReply(c, c->argv[i + 1], &to_id, 0, NULL) != C_OK)
+                    return;
+                have_to = 1;
+                i++;
+            } else {
+                addReplySubcommandSyntaxError(c);
+                return;
+            }
+        }
+        if (!group->dlq || raxSize(group->dlq) == 0) {
+            addReplyArrayLen(c, 0);
+            return;
+        }
+        mstime_t now = commandTimeSnapshot();
+        void *replyptr = addReplyDeferredLen(c);
+        long long out = 0;
+        raxIterator ri;
+        raxStart(&ri, group->dlq);
+        raxSeek(&ri, "^", NULL, 0);
+        while (raxNext(&ri) && out < count) {
+            streamID rid;
+            streamDecodeID(ri.key, &rid);
+            if (have_from && streamCompareID(&rid, &from_id) < 0) continue;
+            if (have_to && streamCompareID(&rid, &to_id) > 0) continue;
+            streamDLQRec *rec = ri.data;
+            if (filter_consumer) {
+                if (sdslen(rec->last_consumer) != sdslen(filter_consumer->ptr) ||
+                    memcmp(rec->last_consumer, filter_consumer->ptr,
+                           sdslen(filter_consumer->ptr)))
+                    continue;
+            }
+            addReplyArrayLen(c, 8);
+            addReplyStreamID(c, &rid);
+            addReplyBulkCBuffer(c, rec->reason, sdslen(rec->reason));
+            addReplyBulkCBuffer(c, rec->last_consumer, sdslen(rec->last_consumer));
+            addReplyLongLong(c, rec->moved_at);
+            addReplyLongLong(c, rec->last_delivery_time);
+            addReplyLongLong(c, (long long)rec->delivery_count_at_move);
+            addReplyLongLong(c, (long long)rec->replay_count);
+            addReplyLongLong(c, now - rec->moved_at);
+            out++;
+        }
+        raxStop(&ri);
+        setDeferredArrayLen(c, replyptr, out);
+        return;
+    }
+
+    if (!strcasecmp(sub, "INFO") && c->argc == 4) {
+        if (!group->dlq || raxSize(group->dlq) == 0) {
+            addReplyMapLen(c, 6);
+            addReplyBulkCString(c, "dlq-count");
+            addReplyLongLong(c, 0);
+            addReplyBulkCString(c, "first-dlq-id");
+            addReplyNull(c);
+            addReplyBulkCString(c, "last-dlq-id");
+            addReplyNull(c);
+            addReplyBulkCString(c, "oldest-age-ms");
+            addReplyNull(c);
+            addReplyBulkCString(c, "newest-age-ms");
+            addReplyNull(c);
+            addReplyBulkCString(c, "replay-count-total");
+            addReplyLongLong(c, 0);
+            return;
+        }
+        mstime_t now = commandTimeSnapshot();
+        raxIterator ri;
+        raxStart(&ri, group->dlq);
+        raxSeek(&ri, "^", NULL, 0);
+        streamID first_id = {0}, last_id = {0};
+        int have_id = 0;
+        mstime_t max_age = 0, min_age = 0;
+        int first_age = 1;
+        uint64_t replay_sum = 0;
+        while (raxNext(&ri)) {
+            streamID this_id;
+            streamDecodeID(ri.key, &this_id);
+            if (!have_id) {
+                first_id = last_id = this_id;
+                have_id = 1;
+            } else {
+                last_id = this_id;
+            }
+            streamDLQRec *rec = ri.data;
+            replay_sum += rec->replay_count;
+            mstime_t age = now - rec->moved_at;
+            if (first_age) {
+                max_age = min_age = age;
+                first_age = 0;
+            } else {
+                if (age > max_age) max_age = age;
+                if (age < min_age) min_age = age;
+            }
+        }
+        raxStop(&ri);
+
+        addReplyMapLen(c, 7);
+        addReplyBulkCString(c, "dlq-count");
+        addReplyLongLong(c, (long long)raxSize(group->dlq));
+        addReplyBulkCString(c, "first-dlq-id");
+        addReplyStreamID(c, &first_id);
+        addReplyBulkCString(c, "last-dlq-id");
+        addReplyStreamID(c, &last_id);
+        addReplyBulkCString(c, "oldest-age-ms");
+        addReplyLongLong(c, max_age);
+        addReplyBulkCString(c, "newest-age-ms");
+        addReplyLongLong(c, min_age);
+        addReplyBulkCString(c, "replay-count-total");
+        addReplyLongLong(c, (long long)replay_sum);
+        addReplyBulkCString(c, "now-ms");
+        addReplyLongLong(c, now);
+        return;
+    }
+
+    if (!strcasecmp(sub, "REPLAY")) {
+        if (c->argc < 8) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
+        if (strcasecmp(c->argv[5]->ptr, "IDS")) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
+        long long numids_ll;
+        if (getRangeLongFromObjectOrReply(c, c->argv[6], 1, 1024, &numids_ll,
+                "numids must be between 1 and 1024") != C_OK)
+            return;
+        int numids = (int)numids_ll;
+        int ids_start = 7;
+        if (c->argc < ids_start + numids) {
+            addReplyErrorArity(c);
+            return;
+        }
+        long long set_retry = -1;
+        if (c->argc > ids_start + numids) {
+            if (c->argc != ids_start + numids + 2 ||
+                strcasecmp(c->argv[ids_start + numids]->ptr, "RETRYCOUNT")) {
+                addReplySubcommandSyntaxError(c);
+                return;
+            }
+            if (getLongLongFromObjectOrReply(c, c->argv[ids_start + numids + 1],
+                    &set_retry, NULL) != C_OK)
+                return;
+            if (set_retry < 0) {
+                addReplyError(c, "RETRYCOUNT must be >= 0");
+                return;
+            }
+        }
+
+        streamConsumer *consumer = streamLookupConsumer(group, c->argv[4]->ptr);
+        if (consumer == NULL) {
+            consumer = streamCreateConsumer(s, group, c->argv[4]->ptr, keyobj,
+                                            c->db->id, SCC_DEFAULT);
+        }
+        consumer->seen_time = commandTimeSnapshot();
+
+        streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
+        streamID *ids = static_ids;
+        if (numids > STREAMID_STATIC_VECTOR_LEN)
+            ids = zmalloc(sizeof(streamID) * numids);
+        for (int j = 0; j < numids; j++) {
+            if (streamParseStrictIDOrReply(c, c->argv[ids_start + j], &ids[j], 0, NULL) != C_OK) {
+                if (ids != static_ids) zfree(ids);
+                return;
+            }
+        }
+
+        size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+        void *replylen = addReplyDeferredLen(c);
+        long nreply = 0;
+        mstime_t now = commandTimeSnapshot();
+
+        for (int j = 0; j < numids; j++) {
+            unsigned char buf[sizeof(streamID)];
+            streamEncodeID(buf, &ids[j]);
+            if (!streamCGLookupDlq(group, buf, NULL)) {
+                addReplyBulkCString(c, "not-in-dlq");
+                nreply++;
+                continue;
+            }
+            if (!streamEntryExists(s, &ids[j])) {
+                streamCGDlqRemove(s, group, buf);
+                addReplyBulkCString(c, "deleted-from-stream");
+                nreply++;
+                server.dirty++;
+                continue;
+            }
+            streamCGDlqRemove(s, group, buf);
+
+            streamNACK *nack = streamCreateNACK(s, consumer, &ids[j]);
+            if (set_retry >= 0)
+                nack->delivery_count = (uint64_t)set_retry;
+            nack->delivery_time = now;
+            raxInsert(group->pel, buf, sizeof(buf), nack, NULL);
+            pelListInsertSorted(group, nack);
+            raxInsert(consumer->pel, buf, sizeof(buf), nack, NULL);
+            nack->cgroup_ref_node = streamLinkCGroupToEntry(s, group, buf);
+
+            addReplyBulkCString(c, "replayed");
+            nreply++;
+            server.dirty++;
+        }
+
+        if (ids != static_ids) zfree(ids);
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(keyobj->ptr), kv, old_alloc, kvobjAllocSize(kv));
+        if (nreply > 0) {
+            keyModified(c, c->db, keyobj, kv, 0);
+            signalKeyAsReady(c->db, keyobj, OBJ_STREAM);
+            notifyKeyspaceEvent(NOTIFY_STREAM, "xdlq-replay", keyobj, c->db->id);
+        }
+        setDeferredArrayLen(c, replylen, nreply);
+        return;
+    }
+
+    if (!strcasecmp(sub, "PURGE")) {
+        if (c->argc < 6 || strcasecmp(c->argv[4]->ptr, "IDS")) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
+        long long numids_ll;
+        if (getRangeLongFromObjectOrReply(c, c->argv[5], 1, 1024, &numids_ll,
+                "numids must be between 1 and 1024") != C_OK)
+            return;
+        int numids = (int)numids_ll;
+        int ids_start = 6;
+        if (c->argc != ids_start + numids) {
+            addReplyErrorArity(c);
+            return;
+        }
+        streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
+        streamID *ids = static_ids;
+        if (numids > STREAMID_STATIC_VECTOR_LEN)
+            ids = zmalloc(sizeof(streamID) * numids);
+        for (int j = 0; j < numids; j++) {
+            if (streamParseStrictIDOrReply(c, c->argv[ids_start + j], &ids[j], 0, NULL) != C_OK) {
+                if (ids != static_ids) zfree(ids);
+                return;
+            }
+        }
+        size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+        void *replylen = addReplyDeferredLen(c);
+        long nreply = 0;
+        for (int j = 0; j < numids; j++) {
+            unsigned char buf[sizeof(streamID)];
+            streamEncodeID(buf, &ids[j]);
+            if (streamCGDlqRemove(s, group, buf)) {
+                addReplyBulkCString(c, "purged");
+                nreply++;
+                server.dirty++;
+            } else {
+                addReplyBulkCString(c, "not-in-dlq");
+                nreply++;
+            }
+        }
+        if (ids != static_ids) zfree(ids);
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(keyobj->ptr), kv, old_alloc, kvobjAllocSize(kv));
+        if (nreply > 0)
+            keyModified(c, c->db, keyobj, kv, 0);
+        setDeferredArrayLen(c, replylen, nreply);
+        return;
+    }
+
+    addReplySubcommandSyntaxError(c);
 }
 
 /* Used by xackdelCommand() */
@@ -4521,11 +5218,18 @@ void xclaimCommand(client *c) {
          * be used to create entries in the PEL. Useful for AOF
          * and replication of consumer groups. */
         if (force && nack == NULL) {
+            if (streamCGLookupDlq(group, buf, NULL))
+                continue;
             /* Create the NACK. */
             nack = streamCreateNACK(s, NULL, &id);
             raxInsert(group->pel,buf,sizeof(buf),nack,NULL);
             pelListInsertAtTail(group, nack);
             nack->cgroup_ref_node = streamLinkCGroupToEntry(s, group, buf);
+        }
+
+        if (nack != NULL && streamCGLookupDlq(group, buf, NULL)) {
+            /* Quarantined dead-letter entries are not claimable. */
+            continue;
         }
 
         if (nack != NULL) {
@@ -5151,7 +5855,7 @@ void xinfoReplyWithStreamInfo(client *c, kvobj *kv) {
             raxSeek(&ri_cgroups,"^",NULL,0);
             while(raxNext(&ri_cgroups)) {
                 streamCG *cg = ri_cgroups.data;
-                addReplyMapLen(c,8);
+                addReplyMapLen(c,11);
 
                 /* Name */
                 addReplyBulkCString(c,"name");
@@ -5180,6 +5884,34 @@ void xinfoReplyWithStreamInfo(client *c, kvobj *kv) {
                 /* NACKed entries count (entries in the NACK zone) */
                 addReplyBulkCString(c,"nacked-count");
                 addReplyLongLong(c,pelListNackedCount(cg));
+
+                /* Dead-letter queue summary (XDLQ) */
+                addReplyBulkCString(c,"dlq-count");
+                addReplyLongLong(c,cg->dlq ? (long long)raxSize(cg->dlq) : 0);
+                streamID dlq_first = {0}, dlq_last = {0};
+                int dlq_ids = 0;
+                if (cg->dlq && raxSize(cg->dlq) > 0) {
+                    raxIterator ri_dlq;
+                    raxStart(&ri_dlq, cg->dlq);
+                    raxSeek(&ri_dlq, "^", NULL, 0);
+                    raxNext(&ri_dlq);
+                    streamDecodeID(ri_dlq.key, &dlq_first);
+                    dlq_last = dlq_first;
+                    while (raxNext(&ri_dlq))
+                        streamDecodeID(ri_dlq.key, &dlq_last);
+                    dlq_ids = 1;
+                    raxStop(&ri_dlq);
+                }
+                addReplyBulkCString(c,"first-dlq-id");
+                if (dlq_ids)
+                    addReplyStreamID(c, &dlq_first);
+                else
+                    addReplyNull(c);
+                addReplyBulkCString(c,"last-dlq-id");
+                if (dlq_ids)
+                    addReplyStreamID(c, &dlq_last);
+                else
+                    addReplyNull(c);
 
                 /* Group PEL */
                 addReplyBulkCString(c,"pending");

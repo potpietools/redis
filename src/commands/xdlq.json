@@ -1,0 +1,9 @@
+{
+    "XDLQ": {
+        "summary": "A container for stream consumer-group dead-letter (XDLQ) commands.",
+        "complexity": "Depends on subcommand.",
+        "group": "stream",
+        "since": "8.9.0",
+        "arity": -2
+    }
+}

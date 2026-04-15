@@ -26,6 +26,10 @@
             [
                 "8.8.0",
                 "Added the `nacked-count` field to consumer groups in `FULL` output."
+            ],
+            [
+                "8.9.0",
+                "Added the `dlq-count`, `first-dlq-id`, and `last-dlq-id` fields to consumer groups in `FULL` output."
             ]
         ],
         "function": "xinfoCommand",
@@ -305,6 +309,34 @@
                                     "nacked-count": {
                                         "description": "number of entries currently in the nacked zone",
                                         "type": "integer"
+                                    },
+                                    "dlq-count": {
+                                        "description": "number of entries in the consumer group's dead-letter queue",
+                                        "type": "integer"
+                                    },
+                                    "first-dlq-id": {
+                                        "description": "smallest stream ID in the dead-letter queue, if any",
+                                        "oneOf": [
+                                            {
+                                                "type": "null"
+                                            },
+                                            {
+                                                "type": "string",
+                                                "pattern": "[0-9]+-[0-9]+"
+                                            }
+                                        ]
+                                    },
+                                    "last-dlq-id": {
+                                        "description": "largest stream ID in the dead-letter queue, if any",
+                                        "oneOf": [
+                                            {
+                                                "type": "null"
+                                            },
+                                            {
+                                                "type": "string",
+                                                "pattern": "[0-9]+-[0-9]+"
+                                            }
+                                        ]
                                     },
                                     "pending": {
                                         "description": "data about all of the unacknowledged entries",

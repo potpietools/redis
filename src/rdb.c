@@ -712,7 +712,7 @@ int rdbSaveObjectType(rio *rdb, robj *o) {
         } else
             serverPanic("Unknown hash encoding");
     case OBJ_STREAM:
-        return rdbSaveType(rdb,RDB_TYPE_STREAM_LISTPACKS_5);
+        return rdbSaveType(rdb,RDB_TYPE_STREAM_LISTPACKS_6);
     case OBJ_MODULE:
         return rdbSaveType(rdb,RDB_TYPE_MODULE_2);
     default:
@@ -737,6 +737,148 @@ int rdbLoadObjectType(rio *rdb) {
  * we serialized the NACKs as well, but when serializing the local consumer
  * PELs we just add the ID, that will be resolved inside the global PEL to
  * put a reference to the same structure. */
+/* COMMIT_MESSAGE (phase 3): "streams: RDB v6 — persist consumer-group XDLQ after NACK zone (LISTPACKS_6)" */
+/* Save consumer-group dead-letter metadata (XDLQ). */
+ssize_t rdbSaveStreamDLQ(rio *rdb, stream *s, streamCG *cg) {
+    ssize_t n, nwritten = 0;
+    size_t cnt = cg->dlq ? raxSize(cg->dlq) : 0;
+    UNUSED(s);
+    if ((n = rdbSaveLen(rdb,cnt)) == -1) return -1;
+    nwritten += n;
+    if (!cnt) return nwritten;
+
+    raxIterator ri;
+    raxStart(&ri, cg->dlq);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        streamDLQRec *rec = ri.data;
+        if ((n = rdbWriteRaw(rdb, ri.key, sizeof(streamID))) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveRawString(rdb, (unsigned char*)rec->reason, sdslen(rec->reason))) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveRawString(rdb, (unsigned char*)rec->last_consumer, sdslen(rec->last_consumer))) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveLen(rdb, rec->delivery_count_at_move)) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveMillisecondTime(rdb, rec->moved_at)) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveMillisecondTime(rdb, rec->last_delivery_time)) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveLen(rdb, rec->replay_count)) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        if ((n = rdbSaveMillisecondTime(rdb, rec->last_replayed_at)) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+        size_t lrc_len = rec->last_replay_consumer ? sdslen(rec->last_replay_consumer) : 0;
+        unsigned char *lrc_ptr = rec->last_replay_consumer ?
+            (unsigned char*)rec->last_replay_consumer : (unsigned char*)"";
+        if ((n = rdbSaveRawString(rdb, lrc_ptr, lrc_len)) == -1) {
+            raxStop(&ri);
+            return -1;
+        }
+        nwritten += n;
+    }
+    raxStop(&ri);
+    return nwritten;
+}
+
+/* COMMIT_MESSAGE (phase 3): "streams: RDB v6 — load stream consumer-group XDLQ (LISTPACKS_6)"
+ * Load DLQ records written by rdbSaveStreamDLQ. Returns 0 on success. */
+static int rdbLoadStreamDLQ(rio *rdb, stream *s, streamCG *cgroup) {
+    uint64_t dlq_cnt = rdbLoadLen(rdb, NULL);
+    if (dlq_cnt == RDB_LENERR) {
+        rdbReportReadError("Stream DLQ count loading failed.");
+        return -1;
+    }
+    for (uint64_t i = 0; i < dlq_cnt; i++) {
+        unsigned char rawid[sizeof(streamID)];
+        if (rioRead(rdb, rawid, sizeof(rawid)) == 0) {
+            rdbReportReadError("Stream DLQ ID loading failed.");
+            return -1;
+        }
+        void *pel_dummy;
+        if (raxFind(cgroup->pel, rawid, sizeof(rawid), &pel_dummy)) {
+            rdbReportCorruptRDB("Stream DLQ entry ID still present in group PEL");
+            return -1;
+        }
+        sds reason = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+        if (reason == NULL) {
+            rdbReportReadError("Stream DLQ reason loading failed.");
+            return -1;
+        }
+        sds last_consumer = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+        if (last_consumer == NULL) {
+            sdsfree(reason);
+            rdbReportReadError("Stream DLQ last_consumer loading failed.");
+            return -1;
+        }
+        uint64_t delivery_count = rdbLoadLen(rdb, NULL);
+        if (delivery_count == RDB_LENERR) {
+            sdsfree(reason);
+            sdsfree(last_consumer);
+            rdbReportReadError("Stream DLQ delivery_count loading failed.");
+            return -1;
+        }
+        mstime_t moved_at = rdbLoadMillisecondTime(rdb, RDB_VERSION);
+        mstime_t last_delivery = rdbLoadMillisecondTime(rdb, RDB_VERSION);
+        uint64_t replay_count = rdbLoadLen(rdb, NULL);
+        if (replay_count == RDB_LENERR) {
+            sdsfree(reason);
+            sdsfree(last_consumer);
+            rdbReportReadError("Stream DLQ replay_count loading failed.");
+            return -1;
+        }
+        mstime_t last_replayed = rdbLoadMillisecondTime(rdb, RDB_VERSION);
+        sds last_replay_consumer = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+        if (last_replay_consumer == NULL) {
+            sdsfree(reason);
+            sdsfree(last_consumer);
+            rdbReportReadError("Stream DLQ last_replay_consumer loading failed.");
+            return -1;
+        }
+        if (rioGetReadError(rdb)) {
+            sdsfree(reason);
+            sdsfree(last_consumer);
+            sdsfree(last_replay_consumer);
+            rdbReportReadError("Stream DLQ metadata loading failed.");
+            return -1;
+        }
+
+        streamDLQRec *rec = streamDLQRecCreate(s, reason, last_consumer,
+                delivery_count, moved_at, last_delivery, replay_count,
+                last_replayed, last_replay_consumer);
+        if (!streamCGDlqInsert(s, cgroup, rawid, rec)) {
+            streamDLQRecDestroy(s, rec);
+            rdbReportCorruptRDB("Duplicated stream DLQ entry for consumer group");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 ssize_t rdbSaveStreamPEL(rio *rdb, rax *pel, int nacks) {
     ssize_t n, nwritten = 0;
 
@@ -1374,6 +1516,13 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
                         nack = nack->pel_next;
                     }
                 }
+
+                /* Save XDLQ dead-letter metadata (RDB_TYPE_STREAM_LISTPACKS_6+). */
+                if ((n = rdbSaveStreamDLQ(rdb, s, cg)) == -1) {
+                    raxStop(&ri);
+                    return -1;
+                }
+                nwritten += n;
             }
             raxStop(&ri);
         }
@@ -3118,7 +3267,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error)
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_2 ||
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_3 ||
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_4 ||
-               rdbtype == RDB_TYPE_STREAM_LISTPACKS_5)
+               rdbtype == RDB_TYPE_STREAM_LISTPACKS_5 ||
+               rdbtype == RDB_TYPE_STREAM_LISTPACKS_6)
     {
         o = createStreamObject();
         stream *s = o->ptr;
@@ -3456,6 +3606,13 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error)
                     pelListInsertNacked(cgroup, nack);
                 }
 
+            }
+
+            if (rdbtype >= RDB_TYPE_STREAM_LISTPACKS_6) {
+                if (rdbLoadStreamDLQ(rdb, s, cgroup) == -1) {
+                    decrRefCount(o);
+                    return NULL;
+                }
             }
 
             /* Verify entries outside the NACK zone all have a consumer
